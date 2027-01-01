@@ -6,7 +6,7 @@ import json
 import math
 import re
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import psycopg
@@ -43,7 +43,10 @@ class _JsonRawNum(Decimal):
 
 
 def _parse_json_raw_num(s: str) -> Decimal:
-    return _JsonRawNum(s)
+    try:
+        return _JsonRawNum(s)
+    except InvalidOperation as exc:
+        raise ValueError("Invalid JSON numeric literal") from exc
 
 
 def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
@@ -52,13 +55,21 @@ def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, int):
+        if val.bit_length() > 14280:
+            return "null"
         return str(val)
     if isinstance(val, _JsonRawNum):
-        return str(val) if val.is_finite() else "null"
+        if not val.is_finite():
+            return "null"
+        if not (-16383 <= val.adjusted() <= 131072):
+            return json.dumps(str(val))
+        return str(val)
     if isinstance(val, Decimal):
         return json.dumps(str(val)) if val.is_finite() else "null"
     if isinstance(val, float):
         return json.dumps(val, allow_nan=False) if math.isfinite(val) else "null"
+    if isinstance(val, (bytes, bytearray)):
+        return json.dumps(_clean_json_str(_encode_bytes_for_text(bytes(val))), ensure_ascii=False)
     if isinstance(val, str):
         return json.dumps(_clean_json_str(val), ensure_ascii=False)
     if isinstance(val, dict):
@@ -85,14 +96,14 @@ def _prepare_pg_json_value(val: Any) -> str:
             if "\x00" not in decoded:
                 parsed = json.loads(decoded, parse_constant=_reject_json_constant, parse_float=_parse_json_raw_num)
                 return _pg_json_dumps(parsed)
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, InvalidOperation):
             pass
         return _pg_json_dumps(_encode_bytes_for_text(raw_b))
     if isinstance(val, str):
         try:
             parsed = json.loads(val, parse_constant=_reject_json_constant, parse_float=_parse_json_raw_num)
             return _pg_json_dumps(parsed)
-        except ValueError:
+        except (ValueError, InvalidOperation):
             return _pg_json_dumps(val)
     if isinstance(val, Decimal):
         return str(val) if val.is_finite() else "null"

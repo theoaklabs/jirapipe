@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 
 from jirapipe.destinations.parquet import (
     TABLE_PKS,
+    _encode_bytes_for_text,
     _normalize_utc,
     _pk_str,
     _safe_partition_key,
@@ -183,6 +184,8 @@ class S3ParquetDestination:
                         raise ValueError(f"Invalid path in S3 endpoint_url '{endpoint_url}'.")
                     if any(seg in (".", "..") for seg in pcand.split("/")):
                         raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
+                if "//" in parsed_ep.path:
+                    raise ValueError(f"Invalid duplicate slash in S3 endpoint_url '{endpoint_url}'.")
                 if scheme == "http" and host_ep not in ("localhost", "127.0.0.1", "::1") and not host_ep.endswith(".localhost"):
                     print(
                         f"[JiraPipe] WARNING: Using plaintext http:// S3 endpoint '{host_ep}'.",
@@ -286,7 +289,8 @@ class S3ParquetDestination:
 
     def get_watermark(self, source_key: str) -> datetime | None:
         state = self._load_state()
-        raw = (state.get(_clean_json_str(str(source_key))) or {}).get("watermark_utc")
+        entry = state.get(_clean_json_str(str(source_key)))
+        raw = entry.get("watermark_utc") if isinstance(entry, dict) else None
         return parse_jira_timestamp(raw)
 
     def save_watermark(
@@ -297,6 +301,9 @@ class S3ParquetDestination:
         *,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        clean_sk = _clean_json_str(str(source_key))
+        if not clean_sk.strip():
+            raise ValueError("source_key must not be empty.")
         state = self._load_state()
         entry: dict[str, Any] = {
             "watermark_utc": _normalize_utc(watermark_utc).isoformat(),
@@ -306,8 +313,8 @@ class S3ParquetDestination:
         if metadata:
             for k, v in metadata.items():
                 if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[k] = v
-        state[_clean_json_str(str(source_key))] = entry
+                    entry[k] = _encode_bytes_for_text(bytes(v)) if isinstance(v, (bytes, bytearray)) else v
+        state[clean_sk] = entry
         obj_path = self._object_path("_jirapipe_state.json")
         if not isinstance(self.fs, pafs.S3FileSystem):
             self.fs.create_dir(obj_path.rsplit("/", 1)[0], recursive=True)

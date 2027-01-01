@@ -211,6 +211,8 @@ def rows_to_aligned_arrow_table(
         fams: set[str] = set()
         has_float = False
         has_unsafe_int = False
+        ex_is_uint64 = False
+        has_negative_int = False
         max_dec_int = 0
         max_dec_scale = 0
         if col in existing_field_map:
@@ -222,6 +224,8 @@ def rows_to_aligned_arrow_table(
                 has_float = True
             elif pa.types.is_int64(ex_type) or pa.types.is_uint64(ex_type):
                 has_unsafe_int = True
+                if pa.types.is_uint64(ex_type):
+                    ex_is_uint64 = True
             elif pa.types.is_decimal(ex_type):
                 max_dec_int = max(max_dec_int, ex_type.precision - ex_type.scale)
                 max_dec_scale = max(max_dec_scale, ex_type.scale)
@@ -235,6 +239,8 @@ def rows_to_aligned_arrow_table(
                 elif vfam == "int":
                     if isinstance(val, int) and abs(val) > _MAX_SAFE_FLOAT_INT:
                         has_unsafe_int = True
+                    if isinstance(val, int) and not isinstance(val, bool) and val < 0:
+                        has_negative_int = True
                     fams.add("number")
                 elif vfam == "decimal" and isinstance(val, Decimal):
                     ds = _decimal_int_and_scale(val)
@@ -252,6 +258,7 @@ def rows_to_aligned_arrow_table(
             or "bigint_overflow" in fams
             or "decimal_overflow" in fams
             or (has_float and has_unsafe_int)
+            or (ex_is_uint64 and has_negative_int)
             or ("decimal" in fams and (max_dec_int + max_dec_scale) > 76)
         ):
             widen_to_string.add(col)
@@ -353,7 +360,35 @@ def merge_arrow_tables(
                     col = col.cast(target_t)
                 cols_cast.append(col)
             existing_table = pa.table(cols_cast, schema=existing_schema)
-        for row in existing_table.to_pylist():
+        try:
+            existing_pyrows = existing_table.to_pylist()
+        except ValueError:
+            ns_cols = [
+                fld.name
+                for fld in existing_table.schema
+                if pa.types.is_timestamp(fld.type) and fld.type.unit == "ns"
+            ]
+            if not ns_cols:
+                raise
+            print(
+                f"[JiraPipe] WARNING: Truncating sub-microsecond nanosecond timestamps to microsecond precision in columns {ns_cols}.",
+                file=sys.stderr,
+            )
+            cast_fields = []
+            cast_arrays = []
+            for idx, fld in enumerate(existing_table.schema):
+                col = existing_table.column(idx)
+                if pa.types.is_timestamp(fld.type) and fld.type.unit == "ns":
+                    us_type = pa.timestamp("us", tz=fld.type.tz)
+                    col = col.cast(us_type, safe=False)
+                    cast_fields.append(pa.field(fld.name, us_type, nullable=fld.nullable))
+                else:
+                    cast_fields.append(fld)
+                cast_arrays.append(col)
+            existing_schema = pa.schema(cast_fields)
+            existing_table = pa.table(cast_arrays, schema=existing_schema)
+            existing_pyrows = existing_table.to_pylist()
+        for row in existing_pyrows:
             key = _pk_str(row.get(pk))
             if key:
                 merged[key] = row
@@ -445,7 +480,8 @@ class ParquetDestination:
 
     def get_watermark(self, source_key: str) -> datetime | None:
         state = self._load_state()
-        raw = (state.get(_clean_json_str(str(source_key))) or {}).get("watermark_utc")
+        entry = state.get(_clean_json_str(str(source_key)))
+        raw = entry.get("watermark_utc") if isinstance(entry, dict) else None
         return parse_jira_timestamp(raw)
 
     def save_watermark(
@@ -456,6 +492,9 @@ class ParquetDestination:
         *,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        clean_sk = _clean_json_str(str(source_key))
+        if not clean_sk.strip():
+            raise ValueError("source_key must not be empty.")
         state = self._load_state()
         entry: dict[str, Any] = {
             "watermark_utc": _normalize_utc(watermark_utc).isoformat(),
@@ -465,8 +504,8 @@ class ParquetDestination:
         if metadata:
             for k, v in metadata.items():
                 if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[k] = v
-        state[_clean_json_str(str(source_key))] = entry
+                    entry[k] = _encode_bytes_for_text(bytes(v)) if isinstance(v, (bytes, bytearray)) else v
+        state[clean_sk] = entry
         self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))
 
     @staticmethod

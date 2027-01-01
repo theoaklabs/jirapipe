@@ -27,7 +27,7 @@ _NESTED_PII_KEYS = frozenset({
     "accountid", "emailaddress", "email", "displayname", "name", "username",
     "key", "author", "approver", "assignee", "reporter", "creator", "user", "owner",
     "approvers", "emails", "displaynames", "accountids", "usernames",
-    "watchers", "users", "owners", "authors", "assignees", "reporters", "creators",
+    "watcher", "watchers", "users", "owners", "authors", "assignees", "reporters", "creators",
 })
 _GENERIC_USER_OBJECT_KEYS = frozenset({"name", "key"})
 _USER_INDICATOR_KEYS = frozenset({
@@ -128,11 +128,31 @@ def _redact_url_account_id(url: str, salt: str) -> str:
     )
 
 
+def _dict_get_clean(d: dict[str, Any], key: str) -> Any:
+    if key in d:
+        return d[key]
+    for k, v in d.items():
+        if _clean_json_str(str(k)) == key:
+            return v
+    return None
+
+
+def _dict_has_clean(d: dict[str, Any], key: str) -> bool:
+    if key in d:
+        return True
+    return any(_clean_json_str(str(k)) == key for k in d.keys())
+
+
+def _is_adf_doc_dict(d: dict[str, Any]) -> bool:
+    raw_t = _dict_get_clean(d, "type")
+    return isinstance(raw_t, str) and _clean_json_str(raw_t) == "doc" and _dict_has_clean(d, "content")
+
+
 def _contains_adf_doc(val: Any, _depth: int = 0, _max_depth: int = 64) -> bool:
     if _depth > _max_depth:
         return True
     if isinstance(val, dict):
-        if val.get("type") == "doc" and "content" in val:
+        if _is_adf_doc_dict(val):
             return True
         return any(_contains_adf_doc(v, _depth=_depth + 1, _max_depth=_max_depth) for v in val.values())
     if isinstance(val, (list, tuple)):
@@ -151,11 +171,11 @@ def _redact_nested_pii(
     if _depth > _max_depth:
         return "[redacted-depth-limit]"
     if isinstance(val, dict):
-        raw_type = val.get("type")
+        raw_type = _dict_get_clean(val, "type")
         is_mention = (
             isinstance(raw_type, str)
             and _clean_json_str(raw_type) == "mention"
-            and isinstance(val.get("attrs"), dict)
+            and isinstance(_dict_get_clean(val, "attrs"), dict)
         )
         low_keys = {_clean_json_str(str(k)).lower() for k in val.keys()}
         dict_is_user_like = (
@@ -298,14 +318,14 @@ def _classify_custom_fields(
     for meta in fields_meta:
         if not isinstance(meta, dict):
             continue
-        fid = str(meta.get("id") or "")
+        fid = _clean_json_str(str(meta.get("id") or ""))
         if not CUSTOMFIELD_COL_RE.match(fid):
             continue
-        name_low = str(meta.get("name") or "").strip().lower()
+        name_low = _clean_json_str(str(meta.get("name") or "")).strip().lower()
         schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
-        stype = str(schema.get("type") or "").strip().lower()
-        items = str(schema.get("items") or "").strip().lower()
-        scustom = str(schema.get("custom") or "").strip().lower()
+        stype = _clean_json_str(str(schema.get("type") or "")).strip().lower()
+        items = _clean_json_str(str(schema.get("items") or "")).strip().lower()
+        scustom = _clean_json_str(str(schema.get("custom") or "")).strip().lower()
         if (
             any(tok in scustom for tok in ("textarea", "textfield", "readonlyfield", "richtext"))
             or ("comment" in scustom and stype in ("string", ""))
@@ -398,37 +418,40 @@ def extract_adf_text(
         if depth > _max_depth:
             return
         if isinstance(cur, dict):
-            ntype = cur.get("type")
-            attrs = cur.get("attrs") if isinstance(cur.get("attrs"), dict) else {}
-            if ntype == "text" and cur.get("text") is not None:
-                cleaned_txt = _clean_json_str(str(cur["text"]))
+            raw_ntype = _dict_get_clean(cur, "type")
+            ntype = _clean_json_str(raw_ntype) if isinstance(raw_ntype, str) else raw_ntype
+            raw_attrs = _dict_get_clean(cur, "attrs")
+            attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+            raw_text = _dict_get_clean(cur, "text")
+            if ntype == "text" and raw_text is not None:
+                cleaned_txt = _clean_json_str(str(raw_text))
                 if pii_salt and "accountid=" in cleaned_txt.lower():
                     cleaned_txt = _redact_url_account_id(cleaned_txt, pii_salt)
                 parts.append(cleaned_txt)
             elif ntype == "hardBreak":
                 parts.append("\n")
             elif ntype == "mention":
-                mention_txt = attrs.get("text")
+                mention_txt = _dict_get_clean(attrs, "text")
                 if mention_txt:
                     cleaned = _clean_json_str(str(mention_txt))
                     parts.append(str(_hash_pii(cleaned, pii_salt)) if pii_salt else cleaned)
             elif ntype == "inlineCard":
-                card_url = attrs.get("url")
+                card_url = _dict_get_clean(attrs, "url")
                 if card_url:
                     cleaned_url = _clean_json_str(str(card_url))
                     if pii_salt and "accountid=" in cleaned_url.lower():
                         cleaned_url = _redact_url_account_id(cleaned_url, pii_salt)
                     parts.append(cleaned_url)
             elif ntype == "status":
-                status_txt = attrs.get("text")
+                status_txt = _dict_get_clean(attrs, "text")
                 if status_txt:
                     parts.append(_clean_json_str(str(status_txt)))
             elif ntype == "emoji":
-                emoji_txt = attrs.get("text") or attrs.get("shortName")
+                emoji_txt = _dict_get_clean(attrs, "text") or _dict_get_clean(attrs, "shortName")
                 if emoji_txt:
                     parts.append(_clean_json_str(str(emoji_txt)))
             elif ntype == "date":
-                ts = attrs.get("timestamp")
+                ts = _dict_get_clean(attrs, "timestamp")
                 if ts is not None:
                     try:
                         ms = int(ts)
@@ -436,7 +459,7 @@ def extract_adf_text(
                         parts.append(dt.date().isoformat())
                     except (TypeError, ValueError, OSError, OverflowError):
                         parts.append(_clean_json_str(str(ts)))
-            raw_content = cur.get("content")
+            raw_content = _dict_get_clean(cur, "content")
             if isinstance(raw_content, (list, tuple)):
                 for child in raw_content:
                     walk(child, depth + 1)
@@ -448,6 +471,8 @@ def extract_adf_text(
 
     walk(node, 0)
     text = _clean_json_str("".join(parts)).strip()
+    if pii_salt and "accountid=" in text.lower():
+        text = _redact_url_account_id(text, pii_salt)
     return text or None
 
 
@@ -519,7 +544,7 @@ def _normalize_customfield_raw(
             return _redact_url_account_id(cleaned, pii_salt)
         return cleaned
     if isinstance(value, dict):
-        if value.get("type") == "doc" and "content" in value:
+        if _is_adf_doc_dict(value):
             return extract_adf_text(value, _max_depth=_max_depth, pii_salt=pii_salt)
         low_keys = {_clean_json_str(str(k)).lower() for k in value.keys()}
         is_user_like = (
@@ -674,7 +699,11 @@ def reconstruct_field_history(
     )
 
     # Deduplicate histories by CANONICAL formatted ID so "1" and "01" collapse cleanly and id=0 is kept.
-    dict_histories = [h for h in (histories or []) if isinstance(h, dict)]
+    dict_histories = (
+        [h for h in histories if isinstance(h, dict)]
+        if isinstance(histories, (list, tuple))
+        else []
+    )
     deduped_by_canon: dict[str, dict[str, Any]] = {}
     anon_histories: list[dict[str, Any]] = []
     for hist in dict_histories:
@@ -923,7 +952,7 @@ def transform_issue_batch(
             fobj = issue_obj.get("fields")
             if isinstance(fobj, dict):
                 for fid in fobj.keys():
-                    if CUSTOMFIELD_COL_RE.match(fid):
+                    if isinstance(fid, str) and CUSTOMFIELD_COL_RE.match(fid):
                         extra_fids.add(fid)
         allowed_ddl_fields = select_promoted_custom_fields(
             clean_meta, max_custom_field_columns, extra_fids=extra_fids
@@ -1000,7 +1029,7 @@ def transform_issue_batch(
         custom_map: dict[str, Any] = {}
         dynamic_cols: dict[str, Any] = {}
         for fid, raw_val in fields.items():
-            if not CUSTOMFIELD_COL_RE.match(fid) or raw_val is None:
+            if not isinstance(fid, str) or not CUSTOMFIELD_COL_RE.match(fid) or raw_val is None:
                 continue
             low_fid = fid.lower()
             if exclude_free_text and (low_fid in ft_fids or _contains_adf_doc(raw_val)):

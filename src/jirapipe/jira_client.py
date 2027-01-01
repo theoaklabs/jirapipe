@@ -362,19 +362,23 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             or any(ch.isspace() for ch in host_part)
         ):
             continue
+        if not host_part.isascii():
+            try:
+                host_part = host_part.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                continue
+            if ".." in host_part:
+                continue
+            if host_part.endswith("."):
+                host_part = host_part[:-1]
+            if not host_part or "*" in host_part or ".." in host_part or host_part.startswith("."):
+                continue
         try:
             ip = ipaddress.ip_address(host_part)
             if had_prefix:
                 continue
             rules.append(_NoProxyRule(host=str(ip), port=port, is_ip=True))
         except ValueError:
-            if not host_part.isascii():
-                try:
-                    host_part = host_part.encode("idna").decode("ascii").lower()
-                except UnicodeError:
-                    continue
-                if not host_part or ".." in host_part or host_part.startswith(".") or host_part.endswith("."):
-                    continue
             rules.append(
                 _NoProxyRule(
                     host=host_part,
@@ -393,6 +397,11 @@ def _url_matches_no_proxy_rules(target_url: str, rules: list[_NoProxyRule]) -> b
     raw_host = (parsed.hostname or "").rstrip(".").lower()
     if not raw_host:
         return False
+    if not raw_host.isascii():
+        try:
+            raw_host = raw_host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return False
     try:
         target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(raw_host)
         norm_host = str(target_ip)
@@ -625,7 +634,13 @@ def _validate_api_path(path: str) -> str:
 
 def _validate_issue_ref(issue_key: Any) -> str:
     raw = "" if issue_key is None else str(issue_key).strip()
-    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or any(ord(ch) < 32 for ch in raw):
+    if (
+        not raw
+        or raw in (".", "..")
+        or "/" in raw
+        or "\\" in raw
+        or any(ord(ch) < 32 or (0xD800 <= ord(ch) <= 0xDFFF) for ch in raw)
+    ):
         raise JiraApiError(f"Invalid issue reference: {issue_key!r}")
     return quote(raw, safe="")
 
@@ -662,7 +677,9 @@ def _raise_for_error(resp: httpx.Response, label: str) -> None:
 def _validate_projects_local(projects: list[str] | None) -> list[str]:
     seen: set[str] = set()
     for raw in projects or []:
-        key = str(raw).strip().upper()
+        if not isinstance(raw, str):
+            raise ValueError(f"Invalid Jira project key {raw!r}. Expected string.")
+        key = raw.strip().upper()
         if not key:
             continue
         if not _PROJECT_KEY_RE.match(key):
@@ -1245,7 +1262,8 @@ class JiraClient:
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             page_sig = tuple(
-                str(v.get("id") if v.get("id") is not None else v.get("name") or "") for v in values
+                _clean_json_str(str(v.get("id") if v.get("id") is not None else v.get("name") or ""))
+                for v in values
             )
             if page_sig and page_sig in seen_sla_sigs:
                 print(

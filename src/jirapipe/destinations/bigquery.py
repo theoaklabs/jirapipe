@@ -392,13 +392,20 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
             elif isinstance(val, date):
                 out[sf.name] = val.isoformat()
             elif isinstance(val, Decimal):
-                out[sf.name] = format(val, "f") if val.is_finite() else None
+                if not val.is_finite():
+                    out[sf.name] = None
+                elif -1000 <= val.adjusted() <= 1000:
+                    out[sf.name] = format(val, "f")
+                else:
+                    out[sf.name] = str(val)
             elif isinstance(val, float):
                 out[sf.name] = val if math.isfinite(val) else None
+            elif isinstance(val, (bool, int)):
+                out[sf.name] = val
             elif isinstance(val, str):
                 out[sf.name] = _clean_json_str(val)
             else:
-                out[sf.name] = val
+                out[sf.name] = _clean_json_str(str(val))
     return out
 
 
@@ -594,15 +601,32 @@ class BigQueryDestination:
             raise ValueError(f"since_days {since_days_val} is out of INT64 range.")
         else:
             since_days = since_days_val
+        clean_sk = _clean_json_str(str(source_key))
+        if not clean_sk.strip():
+            raise ValueError("source_key must not be empty.")
+        raw_tier = meta.get("tier")
+        if raw_tier is None:
+            tier_out = None
+        elif isinstance(raw_tier, (bytes, bytearray)):
+            tier_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_tier)))
+        else:
+            tier_out = _clean_json_str(str(raw_tier))
+        raw_site = meta.get("site_host")
+        if raw_site is None:
+            site_out = None
+        elif isinstance(raw_site, (bytes, bytearray)):
+            site_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_site)))
+        else:
+            site_out = _clean_json_str(str(raw_site))
         row = {
-            "source_key": source_key,
+            "source_key": clean_sk,
             "watermark_utc": wm_iso,
             "updated_at": now_iso,
             "last_run_issues": synced_issues,
-            "tier": str(meta["tier"]) if meta.get("tier") is not None else None,
+            "tier": tier_out,
             "is_partial": bool(meta.get("is_partial", False)),
             "since_days": since_days,
-            "site_host": str(meta["site_host"]) if meta.get("site_host") is not None else None,
+            "site_host": site_out,
         }
         self._merge_rows("_jirapipe_state", "source_key", STATE_SCHEMA, [row])
 

@@ -237,13 +237,14 @@ def run_sync(
         client.verify_cloud_id_binding()
 
     proj_list = validate_project_keys(projects)
+    clean_jql_filter = _validate_jql_filter(jql_filter) if (jql_filter and jql_filter.strip()) else None
     norm_site = client.site_url.rstrip("/").lower()
     raw_site = client.site_url.rstrip("/")
     scope_tail = [",".join(proj_list) or "ALL"]
     if client.cloud_id:
         scope_tail.append(f"cloud:{client.cloud_id.lower()}")
-    if jql_filter and jql_filter.strip():
-        scope_tail.append(f"jql:{jql_filter.strip()}")
+    if clean_jql_filter:
+        scope_tail.append(f"jql:{clean_jql_filter}")
     source_key = "::".join([norm_site, *scope_tail])
     legacy_source_key = "::".join([raw_site, *scope_tail]) if raw_site != norm_site else None
     current_host = _extract_site_host(norm_site)
@@ -318,7 +319,7 @@ def run_sync(
         proj_list,
         watermark,
         tz_name,
-        jql_filter=jql_filter,
+        jql_filter=clean_jql_filter,
         since_days=since_days,
     )
 

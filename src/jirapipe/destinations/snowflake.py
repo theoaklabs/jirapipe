@@ -29,6 +29,9 @@ _SF_TYPE_ALIASES: dict[str, str] = {
     "FLOAT": "DOUBLE",
     "FLOAT4": "DOUBLE",
     "FLOAT8": "DOUBLE",
+    "DOUBLE PRECISION": "DOUBLE",
+    "REAL": "DOUBLE",
+    "SMALLINT": "BIGINT",
 }
 
 
@@ -278,6 +281,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if val is None:
         return None
     norm_type = (dtype or "VARCHAR").strip().upper()
+    norm_type = _SF_TYPE_ALIASES.get(norm_type, norm_type)
     if norm_type in {"DOUBLE", "FLOAT"}:
         if isinstance(val, (bool, bytes, bytearray)):
             return None
@@ -621,15 +625,32 @@ class SnowflakeDestination:
             raise ValueError(f"since_days {since_days_val} is out of NUMBER(38,0) range.")
         else:
             since_days = since_days_val
+        clean_sk = _clean_json_str(str(source_key))
+        if not clean_sk.strip():
+            raise ValueError("source_key must not be empty.")
+        raw_tier = meta.get("tier")
+        if raw_tier is None:
+            tier_out = None
+        elif isinstance(raw_tier, (bytes, bytearray)):
+            tier_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_tier)))
+        else:
+            tier_out = _clean_json_str(str(raw_tier))
+        raw_site = meta.get("site_host")
+        if raw_site is None:
+            site_out = None
+        elif isinstance(raw_site, (bytes, bytearray)):
+            site_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_site)))
+        else:
+            site_out = _clean_json_str(str(raw_site))
         row = {
-            "source_key": source_key,
+            "source_key": clean_sk,
             "watermark_utc": wm_iso,
             "updated_at": now_iso,
             "last_run_issues": synced_issues,
-            "tier": str(meta["tier"]) if meta.get("tier") is not None else None,
+            "tier": tier_out,
             "is_partial": bool(meta.get("is_partial", False)),
             "since_days": since_days,
-            "site_host": str(meta["site_host"]) if meta.get("site_host") is not None else None,
+            "site_host": site_out,
         }
         cols = [
             ("source_key", "VARCHAR"),

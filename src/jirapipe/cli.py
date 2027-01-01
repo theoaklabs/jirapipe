@@ -27,9 +27,11 @@ _PEM_BLOCK_RE = re.compile(
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
-        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey|Digest)(?:[ \t]+(?:\r?\n[ \t]*)?|[ \t]*\r?\n[ \t]*|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["'](?=[A-Za-z0-9._~+/=%:;!-])|\\(?!["'\\])|[A-Za-z0-9._~+/=%:;!-]){2,})
-      | (Bearer(?:[ \t]+|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["'](?=[A-Za-z0-9._~+/=%:;!-])|\\(?!["'\\])|[A-Za-z0-9._~+/=%:;!-]){2,})
-      | (Basic(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
+        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}(?:\\*["'])?(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*))([^\r\n]+)
+      | ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey|NTLM|Negotiate)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["' ](?=[A-Za-z0-9._~+/=%:;!*$@-])|\\(?!["'\\ ])|[A-Za-z0-9._~+/=%:;!*$@-]){2,})
+      | (Bearer(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*(?!!))(?:\\*["'])?)((?:\\\\|\\["' ](?=[A-Za-z0-9._~+/=%:;!*$@-])|\\(?!["'\\ ])|[A-Za-z0-9._~+/=%:;!*$@-]){2,})
+      | (Basic(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
+      | ((?:Token|ApiKey)(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:;!*$@-]{8,})
     )"""
 )
 _JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
@@ -43,16 +45,28 @@ _NUMERIC_PASSWORD_RE = re.compile(
 )
 _ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=-]+[ \t]+){1,12}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,24}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_KEY_RE = re.compile(
-    r"""(?i)([\{,][ \t]*["']?(?:password|bearer)["']?[ \t]*:[ \t]*)"""
+    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
 )
-_YAML_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
+
+
+def _find_yaml_inline_comment(val: str) -> int:
+    """Strictly O(n) scan returning start index of whitespace run preceding '#', or -1."""
+    idx = val.find("#")
+    while idx != -1:
+        if idx > 0 and val[idx - 1] in (" ", "\t"):
+            start = idx - 1
+            while start > 0 and val[start - 1] in (" ", "\t"):
+                start -= 1
+            return start
+        idx = val.find("#", idx + 1)
+    return -1
 
 
 def _redact_yaml_flow_passwords(text: str) -> str:
-    """Strictly O(n) redactor for YAML/JSON flow mappings including nested {}/[] values."""
+    """Strictly O(n) redactor for YAML/JSON flow mappings including tags/anchors and multiline {}/[] values."""
     out: list[str] = []
     pos = 0
     n = len(text)
@@ -63,6 +77,9 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             break
         out.append(text[pos : m.end()])
         i = m.end()
+        tm = _YAML_TAG_ANCHOR_AT_POS_RE.match(text, i)
+        if tm is not None:
+            i = tm.end()
         if i >= n:
             pos = i
             break
@@ -99,11 +116,9 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             i += 1
             while i < n and depth > 0:
                 c = text[i]
-                if c in ("\r", "\n"):
-                    break
                 if c == '"':
                     i += 1
-                    while i < n and text[i] not in ("\r", "\n"):
+                    while i < n:
                         if text[i] == "\\":
                             i += 2
                         elif text[i] == '"':
@@ -114,7 +129,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                     continue
                 if c == "'":
                     i += 1
-                    while i < n and text[i] not in ("\r", "\n"):
+                    while i < n:
                         if text[i] == "\\":
                             i += 2
                         elif text[i] == "'":
@@ -143,6 +158,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
     return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
 _YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -152,19 +168,47 @@ def _strip_yaml_tag_anchor(s: str) -> str:
 
 def _redact_auth_match(m: re.Match[str]) -> str:
     if m.group(1) is not None:
-        tok = m.group(2) or ""
-        if len(tok) < 4:
-            return m.group(0)
         prefix = m.group(1)
-        return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
+        rest = m.group(2) or ""
+        tail = ""
+        m_tail = re.search(r"""([ \t]*\\*["'][ \t]*[,}]?|[ \t]*\})$""", rest)
+        if m_tail is not None and (prefix.lstrip().startswith(('"', "'", "\\")) or m_tail.group(1).lstrip().startswith("}")):
+            tail = m_tail.group(1)
+        return f"{prefix}***{tail}" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***{tail}"
     if m.group(3) is not None:
         tok = m.group(4) or ""
-        if len(tok) < 4:
+        if len(tok) < 4 and "\\" not in tok:
             return m.group(0)
         prefix = m.group(3)
         return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
-    prefix = m.group(5) or ""
-    tok = m.group(6) or ""
+    if m.group(5) is not None:
+        prefix = m.group(5)
+        tok = m.group(6) or ""
+        if len(tok) < 4 and "\\" not in tok:
+            return m.group(0)
+        if "\n" in prefix:
+            tok_core = tok[:-1] if len(tok) > 1 and tok[-1] in ".:," else tok
+            has_non_alpha = any(not c.isalpha() for c in tok_core)
+            is_title_word = (
+                len(tok_core) >= 2
+                and tok_core[0].isupper()
+                and tok_core[1:].islower()
+                and tok_core.isalpha()
+            )
+            has_mixed_case = (
+                any("a" <= c <= "z" for c in tok_core)
+                and any("A" <= c <= "Z" for c in tok_core)
+                and not is_title_word
+            )
+            if not (has_non_alpha or has_mixed_case):
+                return m.group(0)
+        return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
+    if m.group(7) is not None:
+        prefix = m.group(7)
+        tok = m.group(8) or ""
+    else:
+        prefix = m.group(9) or ""
+        tok = m.group(10) or ""
     tok_core = tok[:-1] if len(tok) > 1 and tok[-1] in ".:," else tok
     has_non_alpha = any(not c.isalpha() for c in tok_core)
     is_title_word = (
@@ -486,7 +530,7 @@ def _redact_uri_passwords(text: str) -> str:
                 saw_at_before_i = True
             if ch in " \t\r\n\v\f":
                 if (
-                    ch in " \t"
+                    ch in " \t\r\n"
                     and open_q
                     and valid_userinfo_prefix
                     and not saw_at_before_i
@@ -494,13 +538,19 @@ def _redact_uri_passwords(text: str) -> str:
                     and i >= max_failed_q_scan
                 ):
                     la = i
+                    la_limit = min(n, i + 4096)
                     next_q = -1
                     next_q_tok_start = -1
                     saw_at_la = False
                     saw_qcolon_la = False
                     saw_sep_la = False
-                    while la < n and text[la] not in "\r\n":
+                    while la < la_limit:
                         c_la = text[la]
+                        if c_la == "\n" and (
+                            (la + 1 < la_limit and text[la + 1] == "\n")
+                            or (la + 2 < la_limit and text[la + 1 : la + 3] == "\r\n")
+                        ):
+                            break
                         if c_la == "@":
                             saw_at_la = True
                         elif c_la == ":" and la + 2 < n and text[la + 1 : la + 3] == "//" and saw_at_la:
@@ -564,8 +614,7 @@ def _redact_uri_passwords(text: str) -> str:
                     )
                     if is_term:
                         if (
-                            open_q_bs == 0
-                            and i + 2 < end
+                            i + 2 < n
                             and text[i + 1] == ","
                             and valid_userinfo_prefix
                             and not saw_at_before_i
@@ -573,30 +622,42 @@ def _redact_uri_passwords(text: str) -> str:
                             and i >= max_failed_q_scan
                         ):
                             la = i + 2
-                            while la < end and text[la] in " \t":
-                                la += 1
+                            la_limit = min(n, i + 4096)
                             next_q = -1
+                            next_q_tok_start = -1
                             saw_at = False
                             saw_qcolon = False
-                            while la < end and text[la] not in " \t\r\n\v\f":
-                                if text[la] == open_q:
+                            saw_sep_la = False
+                            while la < la_limit and text[la] not in "\r\n":
+                                c_la = text[la]
+                                if c_la == "@":
+                                    saw_at = True
+                                elif c_la == ":" and la + 2 < n and text[la + 1 : la + 3] == "//" and saw_at:
+                                    saw_sep_la = True
+                                    break
+                                elif c_la == open_q:
                                     q_bs = 0
                                     q_bj = la - 1
                                     while q_bj >= i + 2 and text[q_bj] == "\\":
                                         q_bs += 1
                                         q_bj -= 1
-                                    if q_bs % 2 == 0:
-                                        if la + 1 < end and text[la + 1] == ":" and not saw_at:
+                                    is_la_close = (
+                                        _is_closing_escaped_quote(q_bs, open_q_bs)
+                                        if open_q_bs > 0
+                                        else (q_bs % 2 == 0)
+                                    )
+                                    if is_la_close:
+                                        if la + 1 < n and text[la + 1] == ":" and not saw_at:
                                             saw_qcolon = True
                                         else:
                                             next_q = la
+                                            next_q_tok_start = la - (open_q_bs if open_q_bs > 0 else 0)
                                         break
-                                elif text[la] == "@":
-                                    saw_at = True
                                 la += 1
-                            if next_q != -1 and saw_at and not saw_qcolon:
+                            if next_q != -1 and saw_at and not saw_qcolon and not saw_sep_la:
                                 in_quoted_userinfo_space = True
-                                in_quoted_end_q = next_q
+                                in_quoted_end_q = next_q_tok_start
+                                end = max(end, next_q)
                                 i += 1
                                 continue
                             max_failed_q_scan = max(max_failed_q_scan, la)
@@ -693,11 +754,11 @@ def _redact_yaml_passwords(text: str) -> str:
         eol = rest[len(stripped_eol) :]
         val = stripped_eol
         stripped_val = val.lstrip(" \t")
-        cm = _YAML_INLINE_COMMENT_RE.search(val)
+        cm_pos = _find_yaml_inline_comment(val)
         if stripped_val.startswith("#"):
             val_no_comment = ""
-        elif stripped_val and stripped_val[0] not in ('"', "'") and cm is not None:
-            val_no_comment = val[: cm.start()]
+        elif stripped_val and stripped_val[0] not in ('"', "'") and cm_pos != -1:
+            val_no_comment = val[:cm_pos]
         else:
             val_no_comment = val
         # Empty inline value (including comment-only or standalone tag/anchor): redact next-line scalar(s)
@@ -789,8 +850,89 @@ def _redact_yaml_passwords(text: str) -> str:
                 else:
                     break
             continue
-        # Multiline quoted YAML scalar (including optional tags/anchors before quote)
+        # Multiline YAML flow collection ({...} or [...])
         val_stripped = _strip_yaml_tag_anchor(val.lstrip(" \t"))
+        if val_stripped and val_stripped[0] in "{[":
+            depth = 0
+            j = 0
+            vs_len = len(val_stripped)
+            while j < vs_len:
+                c = val_stripped[j]
+                if c == '"':
+                    j += 1
+                    while j < vs_len:
+                        if val_stripped[j] == "\\":
+                            j += 2
+                        elif val_stripped[j] == '"':
+                            j += 1
+                            break
+                        else:
+                            j += 1
+                    continue
+                if c == "'":
+                    j += 1
+                    while j < vs_len:
+                        if val_stripped[j] == "\\":
+                            j += 2
+                        elif val_stripped[j] == "'" and j + 1 < vs_len and val_stripped[j + 1] == "'":
+                            j += 2
+                        elif val_stripped[j] == "'":
+                            j += 1
+                            break
+                        else:
+                            j += 1
+                    continue
+                if c in "{[":
+                    depth += 1
+                elif c in "}]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append(f"{prefix}***{eol}")
+            i += 1
+            while depth > 0 and i < len(lines):
+                nxt = lines[i]
+                nxt_s = nxt.rstrip("\r\n")
+                nxt_eol = nxt[len(nxt_s) :]
+                k = 0
+                ns_len = len(nxt_s)
+                while k < ns_len and depth > 0:
+                    c = nxt_s[k]
+                    if c == '"':
+                        k += 1
+                        while k < ns_len:
+                            if nxt_s[k] == "\\":
+                                k += 2
+                            elif nxt_s[k] == '"':
+                                k += 1
+                                break
+                            else:
+                                k += 1
+                        continue
+                    if c == "'":
+                        k += 1
+                        while k < ns_len:
+                            if nxt_s[k] == "\\":
+                                k += 2
+                            elif nxt_s[k] == "'" and k + 1 < ns_len and nxt_s[k + 1] == "'":
+                                k += 2
+                            elif nxt_s[k] == "'":
+                                k += 1
+                                break
+                            else:
+                                k += 1
+                        continue
+                    if c in "{[":
+                        depth += 1
+                    elif c in "}]":
+                        depth -= 1
+                    k += 1
+                pad_len = len(nxt_s) - len(nxt_s.lstrip(" \t"))
+                out.append(f"{nxt_s[:pad_len]}***{nxt_eol}")
+                i += 1
+            continue
+        # Multiline quoted YAML scalar (including optional tags/anchors before quote)
         if val_stripped and val_stripped[0] in ('"', "'"):
             q = val_stripped[0]
             closed = False
@@ -827,9 +969,8 @@ def _redact_yaml_passwords(text: str) -> str:
                 i += 1
             continue
         # Preserve trailing YAML comment if unquoted
-        cm_tail = _YAML_INLINE_COMMENT_RE.search(val)
-        if cm_tail is not None:
-            comment = val[cm_tail.start() :]
+        if cm_pos != -1:
+            comment = val[cm_pos:]
             out.append(f"{prefix}***{comment}{eol}")
         else:
             out.append(f"{prefix}***{eol}")
