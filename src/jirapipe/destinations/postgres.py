@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 import psycopg
 from psycopg import sql
 
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch
+from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
+from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps
 
 _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 
@@ -208,10 +209,10 @@ class PostgresDestination:
                             source_key TEXT PRIMARY KEY,
                             watermark_utc TIMESTAMPTZ NOT NULL,
                             updated_at TIMESTAMPTZ NOT NULL,
-                            last_run_issues INTEGER NOT NULL DEFAULT 0,
+                            last_run_issues BIGINT NOT NULL DEFAULT 0,
                             tier TEXT,
                             is_partial BOOLEAN NOT NULL DEFAULT FALSE,
-                            since_days INTEGER,
+                            since_days BIGINT,
                             site_host TEXT
                         )
                         """
@@ -220,7 +221,7 @@ class PostgresDestination:
                 for col_name, col_def in (
                     ("tier", "TEXT"),
                     ("is_partial", "BOOLEAN NOT NULL DEFAULT FALSE"),
-                    ("since_days", "INTEGER"),
+                    ("since_days", "BIGINT"),
                     ("site_host", "TEXT"),
                 ):
                     cur.execute(
@@ -485,10 +486,10 @@ class PostgresDestination:
             return 0
         deduped_by_pk: dict[str, dict[str, Any]] = {}
         for row in rows:
-            key = row.get(pk)
-            if key is None or key == "":
+            key = _pk_str(row.get(pk))
+            if not key:
                 continue
-            deduped_by_pk[str(key)] = row
+            deduped_by_pk[key] = row
         deduped_rows = list(deduped_by_pk.values())
         if not deduped_rows:
             return 0
@@ -510,6 +511,7 @@ class PostgresDestination:
             update_assignments,
         )
 
+        _numeric_pg_types = frozenset({"SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION", "NUMERIC", "DECIMAL"})
         values = []
         for row in deduped_rows:
             tup: list[Any] = []
@@ -519,13 +521,29 @@ class PostgresDestination:
                 if val is not None:
                     if isinstance(val, datetime):
                         aware = _normalize_utc(val)
-                        val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else aware
+                        val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else (
+                            _safe_json_dumps(aware.isoformat()) if pg_type in {"JSON", "JSONB"} else aware
+                        )
                     elif isinstance(val, float) and not math.isfinite(val):
                         val = None
-                    elif (pg_type in _TEXT_PG_TYPES or pg_type in {"JSON", "JSONB"}) and isinstance(val, (dict, list)):
-                        from jirapipe.transform import _safe_json_dumps
+                    elif isinstance(val, Decimal) and not val.is_finite():
+                        val = None
+                    elif pg_type in _numeric_pg_types and isinstance(val, bool):
+                        val = None
+                    elif pg_type in {"JSON", "JSONB"}:
+                        if isinstance(val, str):
+                            import json as _json
 
+                            try:
+                                _json.loads(val)
+                            except ValueError:
+                                val = _safe_json_dumps(val)
+                        else:
+                            val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+                    elif pg_type in _TEXT_PG_TYPES and isinstance(val, (dict, list)):
                         val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+                    elif pg_type in _TEXT_PG_TYPES and isinstance(val, (bytes, bytearray)):
+                        val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES and not isinstance(val, str):
                         val = str(val)
                 tup.append(val)

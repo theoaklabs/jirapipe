@@ -13,7 +13,33 @@ from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, parse_jira_timestamp
+from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
+from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
+
+_SF_INT_MAX = 10**38 - 1
+_SF_INT_MIN = -_SF_INT_MAX
+_SF_TYPE_ALIASES: dict[str, str] = {
+    "TEXT": "VARCHAR",
+    "FLOAT": "DOUBLE",
+    "FLOAT4": "DOUBLE",
+    "FLOAT8": "DOUBLE",
+}
+
+
+def _sf_decimal_to_int(val: Decimal) -> int | None:
+    if not val.is_finite():
+        return None
+    if val.is_zero():
+        return 0
+    if val.adjusted() > 40:
+        return None
+    if val != val.to_integral_value():
+        return None
+    try:
+        iv = int(val)
+    except (ValueError, OverflowError):
+        return None
+    return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
 
 SF_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_$]{0,254}\Z")
 _STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
@@ -184,28 +210,54 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if norm_type == "NUMBER" or norm_type.startswith("NUMBER("):
         if isinstance(val, bool):
             return None
+        is_scale_zero = norm_type.endswith(",0)") or norm_type.endswith(", 0)")
         if isinstance(val, int):
+            if is_scale_zero and not (_SF_INT_MIN <= val <= _SF_INT_MAX):
+                return None
             return val
         if isinstance(val, Decimal):
-            return val if val.is_finite() else None
+            if not val.is_finite():
+                return None
+            if is_scale_zero:
+                return _sf_decimal_to_int(val)
+            return val
         if isinstance(val, float):
             if not math.isfinite(val):
                 return None
+            if is_scale_zero:
+                if not val.is_integer():
+                    return None
+                iv = int(val)
+                return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
             return str(val)
         try:
             d = Decimal(str(val).strip())
-            return d if d.is_finite() else None
+            if not d.is_finite():
+                return None
+            if is_scale_zero:
+                return _sf_decimal_to_int(d)
+            return d
         except (InvalidOperation, ValueError):
             return None
     if norm_type in {"BIGINT", "INT", "INTEGER"}:
         if isinstance(val, bool):
             return None
         if isinstance(val, float):
-            return int(val) if (math.isfinite(val) and val.is_integer()) else None
+            if math.isfinite(val) and val.is_integer():
+                iv = int(val)
+                return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
+            return None
         if isinstance(val, Decimal):
-            return int(val) if (val.is_finite() and val == val.to_integral_value()) else None
+            return _sf_decimal_to_int(val)
         try:
-            return int(val)
+            if isinstance(val, str):
+                s_val = val.strip()
+                if len(s_val) > 45:
+                    return None
+                iv = int(s_val)
+            else:
+                iv = int(val)
+            return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
         except (TypeError, ValueError, OverflowError):
             return None
     if norm_type == "BOOLEAN":
@@ -242,18 +294,10 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if isinstance(val, datetime):
         return _normalize_utc(val).isoformat()
     if isinstance(val, (dict, list)):
-        from jirapipe.transform import _safe_json_dumps
-
         return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
     if isinstance(val, (bytes, bytearray)):
-        import base64
-
-        raw_b = bytes(val)
-        try:
-            return raw_b.decode("utf-8")
-        except UnicodeDecodeError:
-            return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
-    return val if isinstance(val, str) else str(val)
+        return _encode_bytes_for_text(bytes(val))
+    return (val if isinstance(val, str) else str(val)).replace("\x00", "")
 
 
 class SnowflakeDestination:
@@ -404,6 +448,8 @@ class SnowflakeDestination:
                         dtype = f"NUMBER({int(row[2])},{int(row[3])})"
                     else:
                         dtype = "DOUBLE"
+                else:
+                    dtype = _SF_TYPE_ALIASES.get(dtype, dtype)
                 self._issue_columns[col_name] = dtype
             self._safe_commit()
         except Exception:
@@ -427,7 +473,14 @@ class SnowflakeDestination:
                 else:
                     ex_type = self._issue_columns[col_name]
                     if ex_type != sf_type and ex_type != "VARCHAR":
+                        narrow_num = False
                         if ex_type.startswith("NUMBER(") and sf_type == "DOUBLE":
+                            try:
+                                prec_str = ex_type[len("NUMBER(") :].split(",", 1)[0].strip()
+                                narrow_num = int(prec_str) <= 15
+                            except ValueError:
+                                narrow_num = False
+                        if narrow_num:
                             try:
                                 cur.execute(
                                     f'ALTER TABLE {self._fq("ISSUES")} ALTER COLUMN "{col_name.upper()}" SET DATA TYPE DOUBLE'
@@ -441,7 +494,7 @@ class SnowflakeDestination:
                         else:
                             print(
                                 f"[JiraPipe] WARNING: Snowflake column '{col_name}' is {ex_type} but incoming batch has {sf_type}; "
-                                "incompatible values may be stored as NULL.",
+                                "incompatible values may be stored as NULL or lose precision.",
                                 file=sys.stderr,
                             )
             self._safe_commit()
@@ -561,10 +614,10 @@ class SnowflakeDestination:
             return 0
         deduped_by_pk: dict[str, dict[str, Any]] = {}
         for r in rows:
-            raw_key = r.get(pk)
-            if raw_key is None or raw_key == "":
+            pk_key = _pk_str(r.get(pk))
+            if not pk_key:
                 continue
-            deduped_by_pk[str(raw_key)] = r
+            deduped_by_pk[pk_key] = r
         deduped = list(deduped_by_pk.values())
         if not deduped:
             return 0
@@ -625,14 +678,14 @@ class SnowflakeDestination:
                 else:
                     self._pending_customfield_types[fid] = "TEXT"
             if batch.issues:
-                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                valid_issues = [r for r in batch.issues if _pk_str(r.get("issue_id"))]
                 if valid_issues:
                     self._pending_rows.setdefault("issues", []).extend(valid_issues)
                 counts["issues"] = len(valid_issues)
             for table_name, (pk, _) in SF_TABLE_SCHEMAS.items():
                 if table_name == "issues":
                     continue
-                rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
+                rows = [r for r in getattr(batch, table_name, []) if _pk_str(r.get(pk))]
                 if rows:
                     self._pending_rows.setdefault(table_name, []).extend(rows)
                     counts[table_name] = len(rows)

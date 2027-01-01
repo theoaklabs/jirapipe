@@ -18,7 +18,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from jirapipe.transform import SyncBatch, parse_jira_timestamp
+from jirapipe.transform import SyncBatch, _safe_json_dumps, parse_jira_timestamp
 
 TABLE_PKS: dict[str, str] = {
     "issues": "issue_id",
@@ -47,8 +47,37 @@ def _normalize_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+_UTC_TZ_ALIASES = frozenset({"UTC", "+00:00", "ETC/UTC", "Z", "GMT", "ETC/GMT", "UNIVERSAL"})
+
+
 def _pk_str(val: Any) -> str:
-    return "" if val is None or val == "" else str(val)
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val)
+    return "" if not s.strip() else s
+
+
+def _encode_bytes_for_text(raw_b: bytes) -> str:
+    try:
+        decoded = raw_b.decode("utf-8")
+        if decoded.startswith("base64:"):
+            return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
+        return decoded
+    except UnicodeDecodeError:
+        return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
+
+
+def _decimal_int_and_scale(val: Decimal) -> tuple[int, int] | None:
+    if not val.is_finite():
+        return None
+    tup = val.as_tuple()
+    exp = tup.exponent if isinstance(tup.exponent, int) else 0
+    ndigits = len(tup.digits)
+    if exp >= 0:
+        return (ndigits + exp, 0)
+    scale = -exp
+    int_digits = max(0, ndigits - scale)
+    return (int_digits, scale)
 
 
 def _normalize_utc_arrow_type(arrow_type: pa.DataType) -> pa.DataType:
@@ -69,7 +98,7 @@ def _arrow_type_family(arrow_type: pa.DataType) -> str | None:
     if pa.types.is_timestamp(arrow_type):
         if arrow_type.tz is None:
             return "timestamp_naive"
-        if str(arrow_type.tz).upper() in ("UTC", "+00:00", "ETC/UTC", "Z"):
+        if str(arrow_type.tz).upper() in _UTC_TZ_ALIASES:
             return "timestamp_utc"
         return f"timestamp_tz:{arrow_type.tz}"
     if pa.types.is_date(arrow_type):
@@ -87,12 +116,8 @@ def _py_val_family(val: Any) -> str | None:
     if isinstance(val, bool):
         return "bool"
     if isinstance(val, Decimal):
-        if not val.is_finite():
-            return "decimal_overflow"
-        tup = val.as_tuple()
-        exp = tup.exponent if isinstance(tup.exponent, int) else 0
-        total_digits = max(len(tup.digits), abs(exp) + 1) if exp < 0 else len(tup.digits) + exp
-        if len(tup.digits) > 76 or total_digits > 76:
+        ds = _decimal_int_and_scale(val)
+        if ds is None or (ds[0] + ds[1]) > 76:
             return "decimal_overflow"
         return "decimal"
     if isinstance(val, int):
@@ -120,13 +145,9 @@ def _stringify_value(val: Any) -> str | None:
     if isinstance(val, date):
         return val.isoformat()
     if isinstance(val, (bytes, bytearray)):
-        raw_b = bytes(val)
-        try:
-            return raw_b.decode("utf-8")
-        except UnicodeDecodeError:
-            return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
+        return _encode_bytes_for_text(bytes(val))
     if isinstance(val, (list, dict)):
-        return json.dumps(val, separators=(",", ":"), sort_keys=True, default=str)
+        return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
     return str(val)
 
 
@@ -153,6 +174,8 @@ def rows_to_aligned_arrow_table(
         fams: set[str] = set()
         has_float = False
         has_unsafe_int = False
+        max_dec_int = 0
+        max_dec_scale = 0
         if col in existing_field_map:
             ex_type = existing_field_map[col].type
             ex_fam = _arrow_type_family(ex_type)
@@ -160,6 +183,9 @@ def rows_to_aligned_arrow_table(
                 fams.add(ex_fam)
             if pa.types.is_floating(ex_type):
                 has_float = True
+            elif pa.types.is_decimal(ex_type):
+                max_dec_int = max(max_dec_int, ex_type.precision - ex_type.scale)
+                max_dec_scale = max(max_dec_scale, ex_type.scale)
         for row in rows:
             val = row.get(col)
             vfam = _py_val_family(val)
@@ -171,6 +197,14 @@ def rows_to_aligned_arrow_table(
                     if isinstance(val, int) and abs(val) > _MAX_SAFE_FLOAT_INT:
                         has_unsafe_int = True
                     fams.add("number")
+                elif vfam == "decimal" and isinstance(val, Decimal):
+                    ds = _decimal_int_and_scale(val)
+                    if ds is None:
+                        fams.add("decimal_overflow")
+                    else:
+                        max_dec_int = max(max_dec_int, ds[0])
+                        max_dec_scale = max(max_dec_scale, ds[1])
+                        fams.add("decimal")
                 else:
                     fams.add(vfam)
         if (
@@ -179,6 +213,7 @@ def rows_to_aligned_arrow_table(
             or "bigint_overflow" in fams
             or "decimal_overflow" in fams
             or (has_float and has_unsafe_int)
+            or ("decimal" in fams and (max_dec_int + max_dec_scale) > 76)
         ):
             widen_to_string.add(col)
 
@@ -204,7 +239,7 @@ def rows_to_aligned_arrow_table(
         if col in widen_to_string:
             arrays[col] = pa.array(col_vals, type=pa.string())
         elif all(v is None for v in col_vals) and col in existing_field_map:
-            ex_type = existing_field_map[col].type
+            ex_type = _normalize_utc_arrow_type(existing_field_map[col].type)
             if not pa.types.is_null(ex_type):
                 arrays[col] = pa.nulls(num_rows, type=ex_type)
             else:
@@ -233,7 +268,7 @@ def rows_to_aligned_arrow_table(
             if name in new_table.column_names:
                 arr = new_table[name]
                 if arr.type != target_type:
-                    arr = arr.cast(target_type, safe=False)
+                    arr = arr.cast(target_type, safe=True)
                 cols_data[name] = arr
             else:
                 cols_data[name] = pa.nulls(new_table.num_rows, type=target_type)

@@ -25,6 +25,8 @@ _SYSTEM_HISTORY_FIELDS = frozenset({
 _NESTED_PII_KEYS = frozenset({
     "accountid", "emailaddress", "email", "displayname", "name", "username",
     "key", "author", "approver", "assignee", "reporter", "creator", "user", "owner",
+    "approvers", "emails", "displaynames", "accountids", "usernames",
+    "watchers", "users", "owners", "authors", "assignees", "reporters", "creators",
 })
 _ACCOUNT_ID_QS_RE = re.compile(r"(accountId=)([^&\s]+)", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
@@ -82,22 +84,32 @@ def _redact_url_account_id(url: str, salt: str) -> str:
     )
 
 
+def _contains_adf_doc(val: Any) -> bool:
+    if isinstance(val, dict):
+        if val.get("type") == "doc" and "content" in val:
+            return True
+        return any(_contains_adf_doc(v) for v in val.values())
+    if isinstance(val, list):
+        return any(_contains_adf_doc(item) for item in val)
+    return False
+
+
 def _redact_nested_pii(val: Any, salt: str) -> Any:
     """Recursively hash user-identifying fields, URL accountId params, and ADF mentions inside nested structures."""
     if isinstance(val, dict):
-        if val.get("type") == "mention" and isinstance(val.get("attrs"), dict):
-            out_m = dict(val)
-            attrs = dict(val["attrs"])
-            for ak in ("text", "id"):
-                if isinstance(attrs.get(ak), str) and attrs[ak]:
-                    attrs[ak] = _hash_pii(attrs[ak].replace("\x00", ""), salt)
-            out_m["attrs"] = attrs
-            return out_m
+        is_mention = val.get("type") == "mention" and isinstance(val.get("attrs"), dict)
         out: dict[str, Any] = {}
         for k, v in val.items():
             low_k = str(k).lower()
             if low_k in _NESTED_PII_KEYS and isinstance(v, str) and v:
                 out[k] = _hash_pii(v.replace("\x00", ""), salt)
+            elif low_k in _NESTED_PII_KEYS and isinstance(v, list):
+                out[k] = [
+                    _hash_pii(item.replace("\x00", ""), salt)
+                    if isinstance(item, str) and item
+                    else _redact_nested_pii(item, salt)
+                    for item in v
+                ]
             elif low_k == "self" and isinstance(v, str) and "accountid=" in v.lower():
                 out[k] = _redact_url_account_id(v.replace("\x00", ""), salt)
             elif low_k == "avatarurls" and isinstance(v, dict):
@@ -107,6 +119,12 @@ def _redact_nested_pii(val: Any, salt: str) -> Any:
                 }
             else:
                 out[k] = _redact_nested_pii(v, salt)
+        if is_mention and isinstance(out.get("attrs"), dict):
+            attrs = dict(out["attrs"])
+            for ak in ("text", "id", "localId"):
+                if isinstance(attrs.get(ak), str) and attrs[ak] and not attrs[ak].startswith("pii_"):
+                    attrs[ak] = _hash_pii(attrs[ak].replace("\x00", ""), salt)
+            out["attrs"] = attrs
         return out
     if isinstance(val, list):
         return [_redact_nested_pii(item, salt) for item in val]
@@ -351,8 +369,9 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
             and not isinstance(value["child"]["value"], (dict, list))
         ):
             return _strip_nul(f"{value['value']} - {value['child']['value']}")
-        is_user_like = is_user_field or any(
-            k in value for k in ("accountId", "emailAddress", "displayName")
+        low_keys = {str(k).lower() for k in value.keys()}
+        is_user_like = is_user_field or bool(
+            low_keys & {"accountid", "emailaddress", "email", "displayname", "username"}
         )
         for key in ("value", "name", "displayName", "key", "id"):
             if key in value and value[key] is not None and not isinstance(value[key], (dict, list)):
@@ -360,8 +379,10 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
                 if is_user_like and pii_salt and cleaned:
                     return _hash_pii(str(cleaned), pii_salt)
                 return cleaned
-        if is_user_like and pii_salt and value.get("accountId"):
-            return _hash_pii(str(value["accountId"]).replace("\x00", ""), pii_salt)
+        if is_user_like and pii_salt:
+            for k, v in value.items():
+                if str(k).lower() == "accountid" and isinstance(v, str) and v:
+                    return _hash_pii(v.replace("\x00", ""), pii_salt)
         out_val = _redact_nested_pii(value, pii_salt) if pii_salt else value
         return _safe_json_dumps(out_val, separators=(",", ":"), sort_keys=True)
     if isinstance(value, list):
@@ -775,10 +796,7 @@ def transform_issue_batch(
             if not CUSTOMFIELD_COL_RE.match(fid) or raw_val is None:
                 continue
             low_fid = fid.lower()
-            if exclude_free_text and (
-                low_fid in ft_fids
-                or (isinstance(raw_val, dict) and raw_val.get("type") == "doc")
-            ):
+            if exclude_free_text and (low_fid in ft_fids or _contains_adf_doc(raw_val)):
                 continue
             is_user_cf = low_fid in u_fids
             norm_val = normalize_customfield_value(
@@ -913,6 +931,7 @@ def transform_issue_batch(
                 )
             )
 
+        seen_wl_ids: dict[str, dict[str, Any]] = {}
         for wl in worklogs:
             if not isinstance(wl, dict):
                 continue
@@ -927,26 +946,28 @@ def transform_issue_batch(
                     wl_author_id = _hash_pii(str(wl_author_id), active_salt)
                 if wl_author_name is not None:
                     wl_author_name = _hash_pii(str(wl_author_name), active_salt)
-            batch.worklogs.append(
-                {
-                    "worklog_id": f"{stable_ref}:{wl_id}",
-                    "issue_id": issue_id,
-                    "issue_key": issue_key,
-                    "author_account_id": wl_author_id,
-                    "author_display_name": wl_author_name,
-                    "time_spent_seconds": _safe_int(wl.get("timeSpentSeconds"), 0) or 0,
-                    "comment_text": (
-                        None
-                        if exclude_free_text
-                        else extract_adf_text(wl.get("comment"), pii_salt=active_salt)
-                    ),
-                    "started_at": parse_jira_timestamp(wl.get("started")),
-                    "updated_at": parse_jira_timestamp(wl.get("updated")),
-                    "synced_at": now,
-                }
-            )
+            full_wl_id = f"{stable_ref}:{wl_id}"
+            seen_wl_ids[full_wl_id] = {
+                "worklog_id": full_wl_id,
+                "issue_id": issue_id,
+                "issue_key": issue_key,
+                "author_account_id": wl_author_id,
+                "author_display_name": wl_author_name,
+                "time_spent_seconds": _safe_int(wl.get("timeSpentSeconds"), 0) or 0,
+                "comment_text": (
+                    None
+                    if exclude_free_text
+                    else extract_adf_text(wl.get("comment"), pii_salt=active_salt)
+                ),
+                "started_at": parse_jira_timestamp(wl.get("started")),
+                "updated_at": parse_jira_timestamp(wl.get("updated")),
+                "synced_at": now,
+            }
+        batch.worklogs.extend(seen_wl_ids.values())
 
         if include_jsm_slas:
+            seen_sla_cycles: dict[str, dict[str, Any]] = {}
+            seen_unnamed_names: set[str] = set()
             for sla_idx, sla in enumerate(slas):
                 if not isinstance(sla, dict):
                     continue
@@ -954,7 +975,12 @@ def transform_issue_batch(
                 if raw_sla_id is not None and str(raw_sla_id) != "":
                     sla_id = _strip_nul(str(raw_sla_id))
                 elif sla.get("name"):
-                    sla_id = _strip_nul(str(sla.get("name")))
+                    cand_name = _strip_nul(str(sla.get("name")))
+                    if cand_name in seen_unnamed_names:
+                        sla_id = f"{cand_name}#{sla_idx}"
+                    else:
+                        seen_unnamed_names.add(cand_name)
+                        sla_id = cand_name
                 else:
                     sla_id = f"__sla_idx_{sla_idx}"
                 sla_name = _strip_nul(str(sla.get("name") or sla_id))
@@ -971,22 +997,22 @@ def transform_issue_batch(
                     goal_obj = cyc.get("goalDuration") if isinstance(cyc.get("goalDuration"), dict) else {}
                     start_obj = cyc.get("startTime") if isinstance(cyc.get("startTime"), dict) else {}
                     stop_obj = cyc.get("stopTime") if isinstance(cyc.get("stopTime"), dict) else {}
-                    batch.jsm_sla_cycles.append(
-                        {
-                            "sla_cycle_id": f"{stable_ref}:{sla_id}:{cyc_idx}",
-                            "issue_id": issue_id,
-                            "issue_key": issue_key,
-                            "sla_name": sla_name,
-                            "is_completed": is_completed,
-                            "breached": bool(cyc.get("breached", False)),
-                            "paused": bool(cyc.get("paused", False)),
-                            "elapsed_millis": _safe_int(elapsed_obj.get("millis")),
-                            "goal_millis": _safe_int(goal_obj.get("millis")),
-                            "start_time": parse_jira_timestamp(start_obj.get("iso8601")),
-                            "stop_time": parse_jira_timestamp(stop_obj.get("iso8601")),
-                            "synced_at": now,
-                        }
-                    )
+                    full_sla_cid = f"{stable_ref}:{sla_id}:{cyc_idx}"
+                    seen_sla_cycles[full_sla_cid] = {
+                        "sla_cycle_id": full_sla_cid,
+                        "issue_id": issue_id,
+                        "issue_key": issue_key,
+                        "sla_name": sla_name,
+                        "is_completed": is_completed,
+                        "breached": bool(cyc.get("breached", False)),
+                        "paused": bool(cyc.get("paused", False)),
+                        "elapsed_millis": _safe_int(elapsed_obj.get("millis")),
+                        "goal_millis": _safe_int(goal_obj.get("millis")),
+                        "start_time": parse_jira_timestamp(start_obj.get("iso8601")),
+                        "stop_time": parse_jira_timestamp(stop_obj.get("iso8601")),
+                        "synced_at": now,
+                    }
+            batch.jsm_sla_cycles.extend(seen_sla_cycles.values())
 
     text_customfields = [fid for fid, t in batch.customfield_types.items() if t == "TEXT"]
     if text_customfields:

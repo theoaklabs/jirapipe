@@ -85,7 +85,7 @@ def test_ssrf_dns_fail_closed_backend_path_and_issue_ref():
         "jirapipe.jira_client.socket.getaddrinfo",
         return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(httpcore.ConnectError):
             backend.connect_tcp("evil.example", 443)
 
     # Double-encoded traversal, %2f, ..; rejected
@@ -375,7 +375,7 @@ def test_destinations_and_sql_pass4_fixes(tmp_path: Path):
     sla_sql = (root / "sql" / "jsm_sla_compliance.sql").read_text(encoding="utf-8")
     assert "c.breached IS NOT NULL" in sla_sql and "c.breached = FALSE" in sla_sql
     tis_sql = (root / "sql" / "time_in_status.sql").read_text(encoding="utf-8")
-    assert "COALESCE(is_initial_state, FALSE) DESC" in tis_sql and "AS NUMERIC" in tis_sql
+    assert "COALESCE(is_initial_state, FALSE) DESC" in tis_sql and "AS DECIMAL(18, 6)" in tis_sql
 
 
 def test_cli_redaction_pass4():

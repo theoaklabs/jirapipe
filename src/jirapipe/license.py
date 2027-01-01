@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
@@ -141,6 +142,11 @@ def _extract_host(site_url: str | None) -> str:
         try:
             host = host.encode("idna").decode("ascii").rstrip(".").lower()
         except UnicodeError:
+            return ""
+    else:
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
             return ""
     return host
 

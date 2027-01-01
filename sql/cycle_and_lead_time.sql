@@ -22,16 +22,16 @@ SELECT
     f.started_at,
     i.resolved_at,
     -- Postgres/DuckDB: EXTRACT(EPOCH FROM ...) / 3600.0
-    -- BigQuery: TIMESTAMP_DIFF(i.resolved_at, i.created_at, SECOND) / 3600.0
-    -- Snowflake: DATEDIFF('second', i.created_at, i.resolved_at) / 3600.0
+    -- BigQuery: CASE WHEN i.created_at IS NOT NULL AND i.resolved_at >= i.created_at THEN ROUND(TIMESTAMP_DIFF(i.resolved_at, i.created_at, MILLISECOND) / 3600000.0, 2) ELSE NULL END
+    -- Snowflake: CASE WHEN i.created_at IS NOT NULL AND i.resolved_at >= i.created_at THEN ROUND(DATEDIFF('millisecond', i.created_at, i.resolved_at) / 3600000.0, 2) ELSE NULL END
     CASE
         WHEN i.created_at IS NOT NULL AND i.resolved_at >= i.created_at
-        THEN ROUND(CAST(EXTRACT(EPOCH FROM (i.resolved_at - i.created_at)) / 3600.0 AS NUMERIC), 2)
+        THEN ROUND(CAST(EXTRACT(EPOCH FROM (i.resolved_at - i.created_at)) / 3600.0 AS DECIMAL(18, 6)), 2)
         ELSE NULL
     END AS lead_time_hours,
     CASE
         WHEN f.started_at IS NOT NULL AND i.resolved_at >= f.started_at
-        THEN ROUND(CAST(EXTRACT(EPOCH FROM (i.resolved_at - f.started_at)) / 3600.0 AS NUMERIC), 2)
+        THEN ROUND(CAST(EXTRACT(EPOCH FROM (i.resolved_at - f.started_at)) / 3600.0 AS DECIMAL(18, 6)), 2)
         ELSE NULL
     END AS cycle_time_hours
 FROM issues AS i

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,9 @@ from jirapipe.destinations.parquet import (
 from jirapipe.transform import SyncBatch, parse_jira_timestamp
 
 
+_S3_BUCKET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]\Z")
+
+
 def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     """Parse s3://bucket/optional/prefix into (bucket, prefix_without_leading_or_trailing_slash)."""
     if not isinstance(s3_uri, str):
@@ -38,7 +42,8 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     parsed = urlparse(raw)
     if parsed.scheme != "s3" or not parsed.netloc:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
-    if any(ch in parsed.netloc for ch in ("@", ":", "\\", "/")):
+    bucket = parsed.netloc
+    if not _S3_BUCKET_RE.match(bucket) or ".." in bucket:
         raise ValueError(f"Invalid S3 bucket in URI '{s3_uri}'.")
     if parsed.query or parsed.fragment:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain query, or fragment.")
@@ -47,17 +52,31 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
         parts = [p for p in prefix.split("/") if p]
         for p in parts:
             cand = p
-            for _ in range(5):
+            for _ in range(10):
+                low_c = cand.lower()
+                if "%2f" in low_c or "%5c" in low_c or "\\" in cand:
+                    raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe separator.")
+                if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in cand):
+                    raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains control characters.")
+                for seg in cand.split("/"):
+                    if seg in (".", ".."):
+                        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe segment.")
                 dec = unquote(cand)
-                if dec in (".", "..") or "\\" in dec:
-                    raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe segment.")
                 if dec == cand:
                     break
                 cand = dec
-            if p in (".", "..") or "\\" in p:
-                raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix must not contain '.' or '..'.")
+            else:
+                if unquote(cand) != cand:
+                    raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix is excessively percent-encoded.")
+            if cand.lower().find("%2f") != -1 or cand.lower().find("%5c") != -1 or "\\" in cand:
+                raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe separator.")
+            if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in cand):
+                raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains control characters.")
+            for seg in cand.split("/"):
+                if seg in (".", ".."):
+                    raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe segment.")
         prefix = "/".join(parts)
-    return parsed.netloc, prefix
+    return bucket, prefix
 
 
 class S3ParquetDestination:
@@ -106,12 +125,30 @@ class S3ParquetDestination:
                 if scheme not in ("http", "https"):
                     raise ValueError(f"Unsupported S3 endpoint_url scheme '{parsed_ep.scheme}'.")
                 try:
-                    _ = parsed_ep.port
+                    ep_port = parsed_ep.port
                 except ValueError as exc:
                     raise ValueError(f"Invalid port in S3 endpoint_url '{endpoint_url}'.") from exc
+                if ep_port is not None and not (1 <= ep_port <= 65535):
+                    raise ValueError(f"Invalid port {ep_port} in S3 endpoint_url '{endpoint_url}'.")
                 host_ep = (parsed_ep.hostname or "").rstrip(".").lower()
-                if not host_ep:
+                if not host_ep or "%" in parsed_ep.netloc or "%" in host_ep:
                     raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
+                if parsed_ep.path:
+                    pcand = parsed_ep.path
+                    for _ in range(10):
+                        if "\\" in pcand or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in pcand):
+                            raise ValueError(f"Invalid path in S3 endpoint_url '{endpoint_url}'.")
+                        if any(seg in (".", "..") for seg in pcand.split("/")):
+                            raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
+                        pdec = unquote(pcand)
+                        if pdec == pcand:
+                            break
+                        pcand = pdec
+                    else:
+                        if unquote(pcand) != pcand:
+                            raise ValueError(f"Excessively encoded path in S3 endpoint_url '{endpoint_url}'.")
+                    if any(seg in (".", "..") for seg in pcand.split("/")):
+                        raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
                 if scheme == "http" and host_ep not in ("localhost", "127.0.0.1", "::1") and not host_ep.endswith(".localhost"):
                     print(
                         f"[JiraPipe] WARNING: Using plaintext http:// S3 endpoint '{host_ep}'.",
@@ -271,7 +308,8 @@ class S3ParquetDestination:
         for entry in self.fs.get_file_info(selector):
             if entry.type != pafs.FileType.File:
                 continue
-            if not entry.path.endswith("/part-00000.parquet") or "/project=" not in entry.path:
+            rel_suffix = entry.path[len(issues_prefix):] if entry.path.startswith(issues_prefix) else entry.path
+            if not rel_suffix.endswith("/part-00000.parquet") or "/project=" not in rel_suffix:
                 continue
             ids_to_remove = {
                 iid for iid, win_obj in winning_obj_by_id.items() if win_obj != entry.path

@@ -8,6 +8,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,38 @@ from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+_NUMERIC_LABEL_RE = re.compile(r"\A(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)\Z")
+_BLOCKED_IPV6_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),
+    ipaddress.IPv6Network("2001::/32"),
+    ipaddress.IPv6Network("2001:20::/28"),
+)
+_SIXTOFOUR_NET = ipaddress.IPv6Network("2002::/16")
+
+
+def _check_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, raw: str) -> None:
+    target: ipaddress.IPv4Address | ipaddress.IPv6Address = getattr(ip, "ipv4_mapped", None) or ip
+    if isinstance(target, ipaddress.IPv6Address):
+        for net in _BLOCKED_IPV6_NETS:
+            if target in net:
+                raise ValueError(f"Non-public IPv6 address is not permitted as site hostname: '{raw}'.")
+        if target in _SIXTOFOUR_NET and target.sixtofour is not None:
+            _check_global_ip(target.sixtofour, raw)
+            return
+    if (
+        not target.is_global
+        or target.is_private
+        or target.is_loopback
+        or target.is_link_local
+        or target.is_multicast
+        or target.is_reserved
+        or target.is_unspecified
+    ):
+        raise ValueError(f"Non-public IP literal is not permitted as site hostname: '{raw}'.")
 
 _TIER_MAX_SITES: dict[str, int | None] = {
     "starter": 1,
@@ -69,13 +102,24 @@ def _normalize_site_host(raw: str) -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
-    if ip is not None and (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast):
-        raise ValueError(f"Non-public IP literal is not permitted as site hostname: '{raw}'.")
+    if ip is not None:
+        _check_global_ip(ip, raw)
+        host = str(ip)
+    else:
+        if "." not in host:
+            raise ValueError(f"Dotless site hostname is not permitted: '{raw}'.")
+        labels = host.split(".")
+        if all(_NUMERIC_LABEL_RE.match(lbl) for lbl in labels if lbl):
+            raise ValueError(f"Numeric IP-like site hostname is not permitted: '{raw}'.")
     return host
 
 
-def init_keys(private_out: Path) -> str:
+def init_keys(private_out: Path, *, force: bool = False) -> str:
     """Generate an Ed25519 keypair, save the private PEM atomically with mode 0o600, and return base64url public key."""
+    if private_out.exists() and not force:
+        raise FileExistsError(
+            f"Private key file '{private_out}' already exists. Pass --force to overwrite."
+        )
     private_key = Ed25519PrivateKey.generate()
     private_pem = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -173,6 +217,7 @@ def main() -> None:
 
     p_init = sub.add_parser("init-keys", help="Generate Ed25519 signing keypair")
     p_init.add_argument("--private-out", required=True, type=Path, help="Output PEM file path")
+    p_init.add_argument("--force", action="store_true", help="Overwrite an existing private key file")
 
     p_sign = sub.add_parser("sign", help="Sign an offline JP1 license key")
     p_sign.add_argument("--private-key", required=True, type=Path, help="Path to Ed25519 PEM")
@@ -184,7 +229,7 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "init-keys":
-        pub_b64 = init_keys(args.private_out)
+        pub_b64 = init_keys(args.private_out, force=args.force)
         print(f"PRIVATE_KEY_SAVED={args.private_out}")
         print(f"PUBLIC_KEY_B64={pub_b64}")
     elif args.command == "sign":

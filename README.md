@@ -114,7 +114,7 @@ Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`
 2. **Audit Outbound Egress Live:** Pass `--log-http-hosts` to confirm every HTTP request goes strictly to your Jira Cloud host.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.4
+   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.5
    ```
 4. **Least-Privilege Jira Token:** Create a dedicated Jira user/bot with **Browse Projects** read-only access only (or pass `--scoped-token` / `--cloud-id`). Never use a Jira Admin token.
 

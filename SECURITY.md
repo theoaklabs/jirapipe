@@ -9,7 +9,7 @@ JiraPipe is engineered as a **zero-egress Customer-VPC runner**. It runs inside 
    gh attestation verify oci://ghcr.io/theoaklabs/jirapipe:v1 --owner theoaklabs
    ```
 2. **Audit Outbound Egress Live:**
-   Pass `--log-http-hosts` to any `audit` or `sync` run to print every outbound hostname contacted during execution.
+   Pass `--log-http-hosts` to any `audit` or `sync` run to print every Jira HTTP hostname contacted during execution.
 3. **Offline License Verification:**
    `JP1.*` Ed25519 license keys are verified 100% locally with zero network requests.
 4. **Least-Privilege Jira Token:**

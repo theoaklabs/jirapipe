@@ -29,13 +29,13 @@ SELECT
     COALESCE(e.exited_at, CURRENT_TIMESTAMP) AS exited_or_now_at,
     e.is_initial_state,
     -- Postgres/DuckDB: EXTRACT(EPOCH FROM ...) / 3600.0
-    -- BigQuery: TIMESTAMP_DIFF(COALESCE(e.exited_at, CURRENT_TIMESTAMP()), e.entered_at, SECOND) / 3600.0
-    -- Snowflake: DATEDIFF('second', e.entered_at, COALESCE(e.exited_at, CURRENT_TIMESTAMP())) / 3600.0
+    -- BigQuery: CASE WHEN e.entered_at IS NULL THEN NULL WHEN COALESCE(e.exited_at, CURRENT_TIMESTAMP()) >= e.entered_at THEN ROUND(TIMESTAMP_DIFF(COALESCE(e.exited_at, CURRENT_TIMESTAMP()), e.entered_at, MILLISECOND) / 3600000.0, 2) ELSE 0.0 END
+    -- Snowflake: CASE WHEN e.entered_at IS NULL THEN NULL WHEN COALESCE(e.exited_at, CURRENT_TIMESTAMP()) >= e.entered_at THEN ROUND(DATEDIFF('millisecond', e.entered_at, COALESCE(e.exited_at, CURRENT_TIMESTAMP())) / 3600000.0, 2) ELSE 0.0 END
     CASE
         WHEN e.entered_at IS NULL THEN NULL
         WHEN COALESCE(e.exited_at, CURRENT_TIMESTAMP) >= e.entered_at
         THEN ROUND(
-            CAST(EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0 AS NUMERIC),
+            CAST(EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0 AS DECIMAL(18, 6)),
             2
         )
         ELSE 0.0

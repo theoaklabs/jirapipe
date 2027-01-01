@@ -412,7 +412,12 @@ def run_sync(
             )
 
     for issue in client.iter_issues_jql(jql, expand_changelog=want_history, page_size=min(100, batch_size)):
-        issue_id_str = str(issue.get("id") if issue.get("id") is not None else (issue.get("key") or ""))
+        raw_id = issue.get("id")
+        issue_id_str = (
+            str(raw_id)
+            if raw_id is not None and str(raw_id).strip() != ""
+            else str(issue.get("key") or "")
+        )
         if entitlements.max_issues is not None:
             if has_id_tracker:
                 is_known = bool(issue_id_str) and issue_id_str in known_issue_ids
@@ -432,7 +437,7 @@ def run_sync(
                 known_issue_ids.add(issue_id_str)
             else:
                 anonymous_issue_count += 1
-        issue_ref = str(issue.get("id") if issue.get("id") is not None else (issue.get("key") or ""))
+        issue_ref = issue_id_str
         histories = (
             client.get_full_changelog(issue_ref, issue.get("changelog")) if want_history else []
         )

@@ -19,4 +19,5 @@ FROM jsm_sla_cycles AS c
 LEFT JOIN issues AS i
     ON i.issue_id = c.issue_id
 GROUP BY c.sla_name, i.project_key
-ORDER BY i.project_key ASC, c.sla_name ASC;
+-- BigQuery: ORDER BY i.project_key IS NULL ASC, i.project_key ASC, c.sla_name IS NULL ASC, c.sla_name ASC
+ORDER BY i.project_key ASC NULLS LAST, c.sla_name ASC NULLS LAST;

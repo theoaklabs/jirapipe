@@ -113,7 +113,7 @@ def test_license_and_keygen_strict_host_and_atomic_init_keys(tmp_path: Path):
     key_file = tmp_path / "private.pem"
     key_file.write_text("old-content", encoding="utf-8")
     os.chmod(key_file, 0o644)
-    pub_out = keygen.init_keys(key_file)
+    pub_out = keygen.init_keys(key_file, force=True)
     assert pub_out
     assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
 

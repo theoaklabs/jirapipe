@@ -221,12 +221,19 @@ runs:
         JP_IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
+        gh_error() {
+          local msg="$1"
+          msg="${msg//'%'/'%25'}"
+          msg="${msg//$'\r'/'%0D'}"
+          msg="${msg//$'\n'/'%0A'}"
+          echo "::error::${msg}" >&2
+        }
         case "${JP_CMD}" in
           sync|audit|doctor|verify-auth|license-info|check-license) ;;
-          *) echo "::error::Unsupported command '${JP_CMD}'" >&2; exit 1 ;;
+          *) gh_error "Unsupported command '${JP_CMD}'"; exit 1 ;;
         esac
         case "${JP_IMAGE}" in
-          -*|"") echo "::error::Invalid container image reference '${JP_IMAGE}'" >&2; exit 1 ;;
+          -*|"") gh_error "Invalid container image reference '${JP_IMAGE}'"; exit 1 ;;
         esac
 
         # Preserve inherited $GITHUB_ENV / job env vars unless action input is explicitly non-empty.
@@ -263,13 +270,13 @@ runs:
           fi
           CRED_ABS="$(realpath "${GOOGLE_APPLICATION_CREDENTIALS}")"
           RUNNER_TEMP_ABS=""
-          if [ -n "${RUNNER_TEMP:-}" ] && [[ "${RUNNER_TEMP}" == /* ]] && [ "${RUNNER_TEMP}" != "/" ] && [ -d "${RUNNER_TEMP}" ]; then
+          if [ -n "${RUNNER_TEMP:-}" ] && [[ "${RUNNER_TEMP}" == /* ]] && [ -d "${RUNNER_TEMP}" ]; then
             RUNNER_TEMP_ABS="$(realpath "${RUNNER_TEMP}")"
             RUNNER_TEMP_LOGICAL="$(realpath -s "${RUNNER_TEMP}")"
           fi
           NEED_RUNNER_TEMP="false"
-          if [ -n "${RUNNER_TEMP_ABS}" ]; then
-            if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -q '"external_account"' "${CRED_ABS}" 2>/dev/null; then
+          if [ -n "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_ABS}" != "/" ]; then
+            if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -Eq '"type"[[:space:]]*:[[:space:]]*"external_account"' "${CRED_ABS}" 2>/dev/null; then
               NEED_RUNNER_TEMP="true"
             fi
           fi
@@ -347,12 +354,12 @@ runs:
           if [ "${JP_FULL}" = "true" ]; then ARGS+=(--full-refresh); fi
           if [ "${JP_DEST}" = "parquet" ]; then
             case "${JP_OUTPUT_DIR}" in
-              ""|/*) echo "::error::output_dir must be a relative path inside the workspace (got '${JP_OUTPUT_DIR}')" >&2; exit 1 ;;
+              ""|/*) gh_error "output_dir must be a relative path inside the workspace (got '${JP_OUTPUT_DIR}')"; exit 1 ;;
             esac
             OUT_ABS="$(realpath -m "${WORKSPACE}/${JP_OUTPUT_DIR}")"
             case "${OUT_ABS}" in
               "${WORKSPACE}/"*) ;;
-              *) echo "::error::Invalid output_dir '${JP_OUTPUT_DIR}' (must resolve strictly inside workspace)" >&2; exit 1 ;;
+              *) gh_error "Invalid output_dir '${JP_OUTPUT_DIR}' (must resolve strictly inside workspace)"; exit 1 ;;
             esac
             OUT_REL="${OUT_ABS#"${WORKSPACE}/"}"
             mkdir -p "${OUT_ABS}"
@@ -360,17 +367,30 @@ runs:
           fi
         fi
 
+        ENV_KEYS=(JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID FORGE_EMAIL FORGE_API_TOKEN JIRAPIPE_LICENSE_KEY)
+        WORKSPACE_MOUNT="${WORKSPACE}:/data:ro"
+        if [ "${JP_CMD}" = "sync" ]; then
+          ENV_KEYS+=(JIRAPIPE_PII_SALT)
+          case "${JP_DEST}" in
+            parquet)
+              WORKSPACE_MOUNT="${WORKSPACE}:/data"
+              ;;
+            s3)
+              ENV_KEYS+=(JIRAPIPE_S3_URI S3_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN)
+              ;;
+            postgres)
+              ENV_KEYS+=(POSTGRES_DSN PG_SCHEMA)
+              ;;
+            bigquery)
+              ENV_KEYS+=(BQ_PROJECT BQ_DATASET BQ_LOCATION GOOGLE_APPLICATION_CREDENTIALS)
+              ;;
+            snowflake)
+              ENV_KEYS+=(SNOWFLAKE_ACCOUNT SNOWFLAKE_USER SNOWFLAKE_PASSWORD SNOWFLAKE_PRIVATE_KEY_PATH SNOWFLAKE_PRIVATE_KEY_PEM SNOWFLAKE_PRIVATE_KEY_PASSPHRASE SNOWFLAKE_DATABASE SNOWFLAKE_SCHEMA SNOWFLAKE_WAREHOUSE SNOWFLAKE_ROLE)
+              ;;
+          esac
+        fi
         DOCKER_ENV_ARGS=()
-        for var in \
-          JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID \
-          FORGE_EMAIL FORGE_API_TOKEN \
-          JIRAPIPE_LICENSE_KEY JIRAPIPE_PII_SALT \
-          JIRAPIPE_S3_URI S3_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION \
-          AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
-          POSTGRES_DSN PG_SCHEMA BQ_PROJECT BQ_DATASET BQ_LOCATION GOOGLE_APPLICATION_CREDENTIALS \
-          SNOWFLAKE_ACCOUNT SNOWFLAKE_USER SNOWFLAKE_PASSWORD \
-          SNOWFLAKE_PRIVATE_KEY_PATH SNOWFLAKE_PRIVATE_KEY_PEM SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
-          SNOWFLAKE_DATABASE SNOWFLAKE_SCHEMA SNOWFLAKE_WAREHOUSE SNOWFLAKE_ROLE; do
+        for var in "${ENV_KEYS[@]}"; do
           if [ -n "${!var:-}" ]; then
             DOCKER_ENV_ARGS+=(-e "${var}")
           fi
@@ -378,7 +398,7 @@ runs:
 
         set +e
         docker run --rm "${DOCKER_USER_ARGS[@]}" \
-          -v "${WORKSPACE}:/data" \
+          -v "${WORKSPACE_MOUNT}" \
           "${DOCKER_EXTRA_MOUNTS[@]}" \
           "${DOCKER_ENV_ARGS[@]}" \
           "${JP_IMAGE}" "${ARGS[@]}"
