@@ -7,20 +7,43 @@ import argparse
 import base64
 import json
 import os
-import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+_TIER_MAX_SITES: dict[str, int | None] = {
+    "starter": 1,
+    "team": 3,
+    "scale": None,
+}
 
 
 def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def _normalize_site_host(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"Invalid site hostname '{raw}'.")
+    parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Site hostname must not include userinfo: '{raw}'.")
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ValueError(f"Site hostname must not include query or fragment: '{raw}'.")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"Site hostname must not include non-443 port: '{raw}'.")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError(f"Invalid site hostname '{raw}'.")
+    return host
+
+
 def init_keys(private_out: Path) -> str:
-    """Generate an Ed25519 keypair, save the private PEM securely, and return base64url public key."""
+    """Generate an Ed25519 keypair, save the private PEM atomically with mode 0o600, and return base64url public key."""
     private_key = Ed25519PrivateKey.generate()
     private_pem = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -28,8 +51,16 @@ def init_keys(private_out: Path) -> str:
         encryption_algorithm=serialization.NoEncryption(),
     )
     private_out.parent.mkdir(parents=True, exist_ok=True)
-    private_out.write_bytes(private_pem)
-    os.chmod(private_out, stat.S_IRUSR | stat.S_IWUSR)
+    fd = os.open(private_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(private_pem)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
     pub_raw = private_key.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
@@ -48,10 +79,15 @@ def sign_license(
 ) -> str:
     """Sign an offline JP1.<payload>.<signature> license key."""
     tier_norm = tier.strip().lower()
-    if tier_norm not in {"starter", "team", "scale"}:
+    if tier_norm not in _TIER_MAX_SITES:
         raise ValueError(f"Unsupported tier '{tier}'. Expected starter, team, or scale.")
+    clean_org = (org or "").strip()
+    if not clean_org:
+        raise ValueError("org must not be empty or whitespace.")
     if not isinstance(days, int) or isinstance(days, bool) or days < 1 or days > 3650:
         raise ValueError("days must be an integer between 1 and 3650.")
+    if site is not None and sites is not None:
+        raise ValueError("Provide either site or sites, not both.")
 
     private_key = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
     if not isinstance(private_key, Ed25519PrivateKey):
@@ -62,16 +98,23 @@ def sign_license(
     payload: dict[str, object] = {
         "v": "1",
         "tier": tier_norm,
-        "org": org.strip(),
+        "org": clean_org,
         "issued_at": now.isoformat(),
         "expires_at": expires.isoformat(),
     }
-    if sites:
-        norm_sites = sorted({s.strip().rstrip(".").lower() for s in sites if s and s.strip()})
-        if norm_sites:
-            payload["sites"] = norm_sites
-    elif site:
-        payload["site"] = site.strip().rstrip(".").lower()
+
+    max_sites = _TIER_MAX_SITES[tier_norm]
+    if sites is not None:
+        if not sites:
+            raise ValueError("sites list must not be empty.")
+        norm_sites = sorted({_normalize_site_host(s) for s in sites})
+        if max_sites is not None and len(norm_sites) > max_sites:
+            raise ValueError(
+                f"Tier '{tier_norm}' allows at most {max_sites} site(s); got {len(norm_sites)}."
+            )
+        payload["sites"] = norm_sites
+    elif site is not None:
+        payload["site"] = _normalize_site_host(site)
 
     payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     payload_b64 = _b64url_encode(payload_bytes)
@@ -100,7 +143,7 @@ def main() -> None:
         print(f"PRIVATE_KEY_SAVED={args.private_out}")
         print(f"PUBLIC_KEY_B64={pub_b64}")
     elif args.command == "sign":
-        sites_list = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
+        sites_list = [s for s in args.sites.split(",")] if args.sites is not None else None
         token = sign_license(args.private_key, args.tier, args.org, args.days, args.site, sites=sites_list)
         print(token)
 

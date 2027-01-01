@@ -25,15 +25,20 @@ SELECT
     i.issue_type,
     e.status_name,
     e.entered_at,
+    -- BigQuery/Snowflake: use CURRENT_TIMESTAMP() with parentheses
     COALESCE(e.exited_at, CURRENT_TIMESTAMP) AS exited_or_now_at,
     e.is_initial_state,
     -- Postgres/DuckDB: EXTRACT(EPOCH FROM ...) / 3600.0
     -- BigQuery: TIMESTAMP_DIFF(COALESCE(e.exited_at, CURRENT_TIMESTAMP()), e.entered_at, SECOND) / 3600.0
     -- Snowflake: DATEDIFF('second', e.entered_at, COALESCE(e.exited_at, CURRENT_TIMESTAMP())) / 3600.0
-    ROUND(
-        EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0,
-        2
-    ) AS hours_in_status
+    CASE
+        WHEN COALESCE(e.exited_at, CURRENT_TIMESTAMP) >= e.entered_at
+        THEN ROUND(
+            EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0,
+            2
+        )
+        ELSE 0.0
+    END AS hours_in_status
 FROM status_events AS e
 LEFT JOIN issues AS i
     ON i.issue_id = e.issue_id

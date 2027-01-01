@@ -13,7 +13,7 @@ from typing import Any
 CUSTOMFIELD_COL_RE = re.compile(r"\Acustomfield_[0-9]+\Z")
 _STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 CORE_TRACKED_FIELDS = ("status", "priority", "assignee", "issuetype")
-_FREE_TEXT_HISTORY_FIELDS = frozenset({"description", "summary", "comment"})
+_FREE_TEXT_HISTORY_FIELDS = frozenset({"description", "summary", "comment", "environment"})
 _PII_HISTORY_FIELDS = frozenset({"assignee", "reporter", "creator"})
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 
@@ -24,6 +24,17 @@ def _strip_nul(val: Any) -> Any:
     if isinstance(val, str):
         return val.replace("\x00", "")
     return val
+
+
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _sanitize_json_value(val: Any) -> Any:
@@ -51,6 +62,66 @@ def _hash_pii(val: str | None, salt: str) -> str | None:
     return f"pii_{digest}"
 
 
+def _require_pii_salt(hash_user_pii: bool, pii_salt: str | None) -> str | None:
+    if hash_user_pii:
+        if not (pii_salt and pii_salt.strip()):
+            raise ValueError("--hash-user-pii requires a non-empty pii_salt.")
+        return pii_salt
+    return None
+
+
+def _canonical_core_field(field_id: str) -> str:
+    low = field_id.strip().lower()
+    if low == "issue type":
+        return "issuetype"
+    return low
+
+
+def _classify_custom_fields(fields_meta: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    """Return (free_text_custom_fids, user_custom_fids) derived from /rest/api/3/field metadata."""
+    free_text_fids: set[str] = set()
+    user_fids: set[str] = set()
+    for meta in fields_meta:
+        if not isinstance(meta, dict):
+            continue
+        fid = str(meta.get("id") or "")
+        if not CUSTOMFIELD_COL_RE.match(fid):
+            continue
+        schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
+        stype = str(schema.get("type") or "").strip().lower()
+        items = str(schema.get("items") or "").strip().lower()
+        scustom = str(schema.get("custom") or "").strip().lower()
+        if "textarea" in scustom or "textfield" in scustom:
+            free_text_fids.add(fid.lower())
+        if stype == "user" or (stype == "array" and items == "user"):
+            user_fids.add(fid.lower())
+    return free_text_fids, user_fids
+
+
+def select_promoted_custom_fields(
+    fields_meta: list[dict[str, Any]],
+    max_custom_field_columns: int,
+    extra_fids: set[str] | None = None,
+) -> set[str]:
+    """Deterministically select up to max_custom_field_columns ordered numerically by field ID."""
+    if max_custom_field_columns <= 0:
+        return set()
+    candidates: set[str] = set()
+    for meta in fields_meta:
+        if not isinstance(meta, dict):
+            continue
+        fid = str(meta.get("id") or "")
+        if CUSTOMFIELD_COL_RE.match(fid):
+            candidates.add(fid)
+    if extra_fids:
+        for fid in extra_fids:
+            if CUSTOMFIELD_COL_RE.match(fid):
+                candidates.add(fid)
+
+    ordered = sorted(candidates, key=lambda f: int(f.split("_", 1)[1]))
+    return set(ordered[:max_custom_field_columns])
+
+
 def parse_jira_timestamp(raw: Any) -> datetime | None:
     """Parse ISO-8601 Jira timestamps (including -0500 / +0000 / Z) into UTC datetime."""
     if not isinstance(raw, str):
@@ -69,7 +140,11 @@ def parse_jira_timestamp(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def extract_adf_text(node: Any, _max_depth: int = 64) -> str | None:
+def extract_adf_text(
+    node: Any,
+    _max_depth: int = 64,
+    pii_salt: str | None = None,
+) -> str | None:
     """Flatten Atlassian Document Format (ADF) or plain text into clean readable text."""
     if node is None:
         return None
@@ -86,14 +161,18 @@ def extract_adf_text(node: Any, _max_depth: int = 64) -> str | None:
         if isinstance(cur, dict):
             ntype = cur.get("type")
             attrs = cur.get("attrs") if isinstance(cur.get("attrs"), dict) else {}
-            if ntype == "text" and "text" in cur:
+            if ntype == "text" and cur.get("text") is not None:
                 parts.append(str(cur["text"]).replace("\x00", ""))
             elif ntype == "hardBreak":
                 parts.append("\n")
             elif ntype == "mention":
                 mention_txt = attrs.get("text")
                 if mention_txt:
-                    parts.append(str(mention_txt).replace("\x00", ""))
+                    cleaned = str(mention_txt).replace("\x00", "")
+                    if pii_salt:
+                        parts.append(str(_hash_pii(cleaned, pii_salt)))
+                    else:
+                        parts.append(cleaned)
             elif ntype == "inlineCard":
                 card_url = attrs.get("url")
                 if card_url:
@@ -131,7 +210,9 @@ def extract_adf_text(node: Any, _max_depth: int = 64) -> str | None:
 def find_sprint_field_id(fields_meta: list[dict[str, Any]]) -> str:
     """Find the active Jira Software sprint custom field id from /rest/api/3/field metadata."""
     for meta in fields_meta:
-        schema = meta.get("schema") or {}
+        if not isinstance(meta, dict):
+            continue
+        schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
         if schema.get("custom") == "com.pyxis.greenhopper.jira:gh-sprint":
             fid = str(meta.get("id") or "")
             if fid:
@@ -146,13 +227,15 @@ def extract_custom_fields_catalog(
     """Build normalized rows for the `custom_fields` catalog table."""
     rows: list[dict[str, Any]] = []
     for meta in fields_meta:
+        if not isinstance(meta, dict):
+            continue
         field_id = str(meta.get("id") or "")
         if not field_id:
             continue
         is_custom = bool(meta.get("custom")) or field_id.startswith("customfield_")
         if not is_custom:
             continue
-        schema = meta.get("schema") or {}
+        schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
         rows.append(
             {
                 "field_id": _strip_nul(field_id),
@@ -166,7 +249,7 @@ def extract_custom_fields_catalog(
     return rows
 
 
-def normalize_customfield_value(value: Any) -> Any:
+def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_user_field: bool = False) -> Any:
     """Normalize arbitrary Jira customfield_* values into scalar primitives or JSON strings."""
     if value is None:
         return None
@@ -177,10 +260,13 @@ def normalize_customfield_value(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        cleaned = value.replace("\x00", "")
+        if is_user_field and pii_salt and cleaned:
+            return _hash_pii(cleaned, pii_salt)
+        return cleaned
     if isinstance(value, dict):
         if value.get("type") == "doc" and "content" in value:
-            return extract_adf_text(value)
+            return extract_adf_text(value, pii_salt=pii_salt)
         if (
             "value" in value
             and value["value"] is not None
@@ -192,12 +278,20 @@ def normalize_customfield_value(value: Any) -> Any:
             return _strip_nul(f"{value['value']} - {value['child']['value']}")
         for key in ("value", "name", "displayName", "key", "id"):
             if key in value and value[key] is not None and not isinstance(value[key], (dict, list)):
-                return _strip_nul(str(value[key]))
+                cleaned = _strip_nul(str(value[key]))
+                if is_user_field and pii_salt and key in ("displayName", "name", "id") and cleaned:
+                    return _hash_pii(str(cleaned), pii_salt)
+                return cleaned
+        if is_user_field and pii_salt and value.get("accountId"):
+            return _hash_pii(str(value["accountId"]).replace("\x00", ""), pii_salt)
         return _safe_json_dumps(value, separators=(",", ":"), sort_keys=True)
     if isinstance(value, list):
         if not value:
             return None
-        normalized_items = [normalize_customfield_value(item) for item in value]
+        normalized_items = [
+            normalize_customfield_value(item, pii_salt=pii_salt, is_user_field=is_user_field)
+            for item in value
+        ]
         return _safe_json_dumps(normalized_items, separators=(",", ":"))
     return _strip_nul(str(value))
 
@@ -216,22 +310,22 @@ def infer_sql_type(schema_type: str | None, value: Any = None) -> str:
 
 def _current_core_field_pair(fields: dict[str, Any], field_id: str) -> tuple[str | None, str | None]:
     if field_id == "status":
-        obj = fields.get("status") or {}
+        obj = fields.get("status") if isinstance(fields.get("status"), dict) else {}
         return (str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
     if field_id == "priority":
-        obj = fields.get("priority") or {}
+        obj = fields.get("priority") if isinstance(fields.get("priority"), dict) else {}
         return (str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
     if field_id == "assignee":
-        obj = fields.get("assignee") or {}
+        obj = fields.get("assignee") if isinstance(fields.get("assignee"), dict) else {}
         return (obj.get("accountId"), obj.get("displayName"))
     if field_id == "issuetype":
-        obj = fields.get("issuetype") or {}
+        obj = fields.get("issuetype") if isinstance(fields.get("issuetype"), dict) else {}
         return (str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
     return (None, None)
 
 
 def _format_history_id_part(raw_hist_id: str) -> str:
-    if raw_hist_id.isdigit():
+    if raw_hist_id.isascii() and raw_hist_id.isdigit():
         return f"{int(raw_hist_id):012d}"
     return raw_hist_id
 
@@ -243,44 +337,75 @@ def reconstruct_field_history(
     exclude_free_text: bool = False,
     hash_user_pii: bool = False,
     pii_salt: str | None = None,
+    free_text_fields: set[str] | None = None,
+    user_fields: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Emit full field-history rows including synthesized initial `issue_created` state."""
-    issue_id = str(issue.get("id") or "")
-    issue_key = str(issue.get("key") or "")
+    active_salt = _require_pii_salt(hash_user_pii, pii_salt)
+    issue_id = _strip_nul(str(issue.get("id") or ""))
+    issue_key = _strip_nul(str(issue.get("key") or ""))
     stable_ref = issue_id or issue_key
-    fields = issue.get("fields") or {}
+    fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
     created_at = parse_jira_timestamp(fields.get("created")) or synced_at
-    creator = fields.get("creator") or fields.get("reporter") or {}
+    creator = fields.get("creator") if isinstance(fields.get("creator"), dict) else None
+    if creator is None:
+        creator = fields.get("reporter") if isinstance(fields.get("reporter"), dict) else {}
     creator_id = _strip_nul(creator.get("accountId"))
     creator_name = _strip_nul(creator.get("displayName"))
-    active_salt = pii_salt if (hash_user_pii and pii_salt) else None
-    if active_salt and creator_name is not None:
-        creator_name = _hash_pii(str(creator_name), active_salt)
+    if active_salt:
+        if creator_id is not None:
+            creator_id = _hash_pii(str(creator_id), active_salt)
+        if creator_name is not None:
+            creator_name = _hash_pii(str(creator_name), active_salt)
+
+    all_free_text = _FREE_TEXT_HISTORY_FIELDS | ({f.lower() for f in free_text_fields} if free_text_fields else set())
+    all_pii_fields = _PII_HISTORY_FIELDS | ({f.lower() for f in user_fields} if user_fields else set())
+
+    # Deduplicate histories by non-empty id (keeping latest) and filter non-dict entries.
+    dict_histories = [h for h in (histories or []) if isinstance(h, dict)]
+    deduped_by_id: dict[str, dict[str, Any]] = {}
+    anon_histories: list[dict[str, Any]] = []
+    for hist in dict_histories:
+        raw_id = _strip_nul(str(hist.get("id") or ""))
+        if raw_id:
+            deduped_by_id[raw_id] = hist
+        else:
+            anon_histories.append(hist)
+    unique_histories = list(deduped_by_id.values()) + anon_histories
 
     def sort_key(h: dict[str, Any]) -> tuple[datetime, int, str]:
         dt = parse_jira_timestamp(h.get("created")) or created_at
-        raw_id = str(h.get("id") or "")
-        try:
-            hid = int(raw_id)
-        except (TypeError, ValueError):
-            hid = 0
+        raw_id = _strip_nul(str(h.get("id") or ""))
+        hid = int(raw_id) if (raw_id.isascii() and raw_id.isdigit()) else 0
         return (dt, hid, raw_id)
 
-    sorted_histories = sorted(histories, key=sort_key)
+    sorted_histories = sorted(unique_histories, key=sort_key)
     earliest_by_field: dict[str, dict[str, Any]] = {}
+    seen_canonical_fields: set[str] = set()
     events: list[dict[str, Any]] = []
+    anon_seq = 0
 
     for hist in sorted_histories:
-        raw_hist_id = str(hist.get("id") or "")
-        hist_part = _format_history_id_part(raw_hist_id)
+        raw_hist_id = _strip_nul(str(hist.get("id") or ""))
+        if raw_hist_id:
+            hist_part = _format_history_id_part(raw_hist_id)
+        else:
+            anon_seq += 1
+            hist_part = f"anon_{anon_seq:06d}"
+
         changed_at = parse_jira_timestamp(hist.get("created")) or created_at
-        author = hist.get("author") or {}
+        author = hist.get("author") if isinstance(hist.get("author"), dict) else {}
         author_id = _strip_nul(author.get("accountId"))
         author_name = _strip_nul(author.get("displayName"))
-        if active_salt and author_name is not None:
-            author_name = _hash_pii(str(author_name), active_salt)
+        if active_salt:
+            if author_id is not None:
+                author_id = _hash_pii(str(author_id), active_salt)
+            if author_name is not None:
+                author_name = _hash_pii(str(author_name), active_salt)
 
-        for idx, item in enumerate(hist.get("items") or []):
+        raw_items = hist.get("items")
+        items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+        for idx, item in enumerate(items):
             field_id = _strip_nul(str(item.get("fieldId") or item.get("field") or f"unknown_{idx}"))
             field_name = _strip_nul(str(item.get("field") or field_id))
             from_val = _strip_nul(str(item.get("from"))) if item.get("from") is not None else None
@@ -288,6 +413,8 @@ def reconstruct_field_history(
             to_val = _strip_nul(str(item.get("to"))) if item.get("to") is not None else None
             to_str = _strip_nul(str(item.get("toString"))) if item.get("toString") is not None else None
 
+            canon_fid = _canonical_core_field(field_id)
+            seen_canonical_fields.add(canon_fid)
             if field_id not in earliest_by_field:
                 earliest_by_field[field_id] = {
                     "field_name": field_name,
@@ -296,14 +423,18 @@ def reconstruct_field_history(
                 }
 
             lower_fid = field_id.lower()
-            if exclude_free_text and lower_fid in _FREE_TEXT_HISTORY_FIELDS:
+            if exclude_free_text and lower_fid in all_free_text:
                 from_val = None
                 from_str = None
                 to_val = None
                 to_str = None
-            elif active_salt and lower_fid in _PII_HISTORY_FIELDS:
+            elif active_salt and lower_fid in all_pii_fields:
+                if from_val is not None:
+                    from_val = _hash_pii(from_val, active_salt)
                 if from_str is not None:
                     from_str = _hash_pii(from_str, active_salt)
+                if to_val is not None:
+                    to_val = _hash_pii(to_val, active_salt)
                 if to_str is not None:
                     to_str = _hash_pii(to_str, active_salt)
 
@@ -336,11 +467,14 @@ def reconstruct_field_history(
         lower_fid = field_id.lower()
         to_val_out = from_val
         to_str_out = from_str
-        if exclude_free_text and lower_fid in _FREE_TEXT_HISTORY_FIELDS:
+        if exclude_free_text and lower_fid in all_free_text:
             to_val_out = None
             to_str_out = None
-        elif active_salt and lower_fid in _PII_HISTORY_FIELDS and to_str_out is not None:
-            to_str_out = _hash_pii(to_str_out, active_salt)
+        elif active_salt and lower_fid in all_pii_fields:
+            if to_val_out is not None:
+                to_val_out = _hash_pii(to_val_out, active_salt)
+            if to_str_out is not None:
+                to_str_out = _hash_pii(to_str_out, active_salt)
         synthesized.append(
             {
                 "history_id": f"{stable_ref}:created:{field_id}",
@@ -362,15 +496,18 @@ def reconstruct_field_history(
 
     # 2. For core tracked fields never changed after creation, snapshot current value as initial state.
     for core_field in CORE_TRACKED_FIELDS:
-        if core_field in earliest_by_field:
+        if core_field in seen_canonical_fields:
             continue
         cur_val, cur_str = _current_core_field_pair(fields, core_field)
         cur_val = _strip_nul(str(cur_val)) if cur_val is not None else None
         cur_str = _strip_nul(str(cur_str)) if cur_str is not None else None
         if (cur_val is None or cur_val == "") and (cur_str is None or cur_str == ""):
             continue
-        if active_salt and core_field.lower() in _PII_HISTORY_FIELDS and cur_str is not None:
-            cur_str = _hash_pii(cur_str, active_salt)
+        if active_salt and core_field.lower() in all_pii_fields:
+            if cur_val is not None:
+                cur_val = _hash_pii(cur_val, active_salt)
+            if cur_str is not None:
+                cur_str = _hash_pii(cur_str, active_salt)
         synthesized.append(
             {
                 "history_id": f"{stable_ref}:created:{core_field}",
@@ -416,40 +553,54 @@ def transform_issue_batch(
     exclude_free_text: bool = False,
     hash_user_pii: bool = False,
     pii_salt: str | None = None,
+    allowed_custom_fields: set[str] | None = None,
 ) -> SyncBatch:
     """Transform raw Jira Cloud issues + sub-paginated details into normalized table batches."""
+    active_salt = _require_pii_salt(hash_user_pii, pii_salt)
     now = synced_at or datetime.now(timezone.utc)
-    sprint_field_id = find_sprint_field_id(fields_meta)
-    meta_by_id = {str(m.get("id")): m for m in fields_meta if m.get("id")}
-    active_salt = pii_salt if (hash_user_pii and pii_salt) else None
+    clean_meta = [m for m in (fields_meta or []) if isinstance(m, dict)]
+    sprint_field_id = find_sprint_field_id(clean_meta)
+    meta_by_id = {str(m.get("id")): m for m in clean_meta if m.get("id")}
+    free_text_custom_fids, user_custom_fids = _classify_custom_fields(clean_meta)
 
-    # Deterministically cap promoted customfield_* DDL columns to avoid Postgres 1,600-col limit.
-    allowed_ddl_fields: set[str] = set()
-    if include_customfield_ddl and max_custom_field_columns > 0:
-        candidate_fids: set[str] = {
-            fid for fid in meta_by_id.keys() if CUSTOMFIELD_COL_RE.match(fid)
-        }
+    if not include_customfield_ddl:
+        allowed_ddl_fields: set[str] = set()
+    elif allowed_custom_fields is not None:
+        allowed_ddl_fields = {f for f in allowed_custom_fields if CUSTOMFIELD_COL_RE.match(f)}
+    else:
+        extra_fids: set[str] = set()
         for entry in issues_with_details:
-            for fid in (entry["issue"].get("fields") or {}).keys():
-                if CUSTOMFIELD_COL_RE.match(fid):
-                    candidate_fids.add(fid)
-        allowed_ddl_fields = set(sorted(candidate_fids)[:max_custom_field_columns])
+            issue_obj = entry.get("issue") if isinstance(entry, dict) else None
+            if not isinstance(issue_obj, dict):
+                continue
+            fobj = issue_obj.get("fields")
+            if isinstance(fobj, dict):
+                for fid in fobj.keys():
+                    if CUSTOMFIELD_COL_RE.match(fid):
+                        extra_fids.add(fid)
+        allowed_ddl_fields = select_promoted_custom_fields(
+            clean_meta, max_custom_field_columns, extra_fids=extra_fids
+        )
 
     batch = SyncBatch(
-        custom_fields=extract_custom_fields_catalog(fields_meta, now),
+        custom_fields=extract_custom_fields_catalog(clean_meta, now),
     )
     seen_sprints: dict[str, dict[str, Any]] = {}
 
     for entry in issues_with_details:
-        issue = entry["issue"]
+        if not isinstance(entry, dict):
+            continue
+        issue = entry.get("issue")
+        if not isinstance(issue, dict):
+            continue
         histories = entry.get("histories") or []
         worklogs = entry.get("worklogs") or []
         slas = entry.get("slas") or []
 
-        issue_id = str(issue.get("id") or "")
-        issue_key = str(issue.get("key") or "")
+        issue_id = _strip_nul(str(issue.get("id") or ""))
+        issue_key = _strip_nul(str(issue.get("key") or ""))
         stable_ref = issue_id or issue_key
-        fields = issue.get("fields") or {}
+        fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
 
         created_at = parse_jira_timestamp(fields.get("created"))
         updated_at = parse_jira_timestamp(fields.get("updated"))
@@ -457,14 +608,15 @@ def transform_issue_batch(
         if updated_at and (batch.max_updated_utc is None or updated_at > batch.max_updated_utc):
             batch.max_updated_utc = updated_at
 
-        project = fields.get("project") or {}
-        issuetype = fields.get("issuetype") or {}
-        status = fields.get("status") or {}
-        priority = fields.get("priority") or {}
-        assignee = fields.get("assignee") or {}
-        reporter = fields.get("reporter") or {}
-        parent = fields.get("parent") or {}
-        resolution = fields.get("resolution") or {}
+        project = fields.get("project") if isinstance(fields.get("project"), dict) else {}
+        issuetype = fields.get("issuetype") if isinstance(fields.get("issuetype"), dict) else {}
+        status = fields.get("status") if isinstance(fields.get("status"), dict) else {}
+        status_cat = status.get("statusCategory") if isinstance(status.get("statusCategory"), dict) else {}
+        priority = fields.get("priority") if isinstance(fields.get("priority"), dict) else {}
+        assignee = fields.get("assignee") if isinstance(fields.get("assignee"), dict) else {}
+        reporter = fields.get("reporter") if isinstance(fields.get("reporter"), dict) else {}
+        parent = fields.get("parent") if isinstance(fields.get("parent"), dict) else {}
+        resolution = fields.get("resolution") if isinstance(fields.get("resolution"), dict) else {}
 
         # Extract sprints
         sprint_list = fields.get(sprint_field_id) or []
@@ -482,7 +634,7 @@ def transform_issue_batch(
                     "sprint_id": sp_id,
                     "name": _strip_nul(str(sp.get("name") or sp_id)),
                     "state": _strip_nul(str(sp.get("state") or "") or None),
-                    "board_id": str(sp.get("boardId")) if sp.get("boardId") is not None else None,
+                    "board_id": _strip_nul(str(sp.get("boardId"))) if sp.get("boardId") is not None else None,
                     "goal": None if exclude_free_text else _strip_nul(sp.get("goal")),
                     "start_date": parse_jira_timestamp(sp.get("startDate")),
                     "end_date": parse_jira_timestamp(sp.get("endDate")),
@@ -498,13 +650,24 @@ def transform_issue_batch(
         for fid, raw_val in fields.items():
             if not CUSTOMFIELD_COL_RE.match(fid) or raw_val is None:
                 continue
-            norm_val = normalize_customfield_value(raw_val)
+            low_fid = fid.lower()
+            if exclude_free_text and (
+                low_fid in free_text_custom_fids
+                or (isinstance(raw_val, dict) and raw_val.get("type") == "doc")
+            ):
+                continue
+            is_user_cf = low_fid in user_custom_fids
+            norm_val = normalize_customfield_value(
+                raw_val,
+                pii_salt=active_salt,
+                is_user_field=is_user_cf,
+            )
             if norm_val is None:
                 continue
             custom_map[fid] = norm_val
             if include_customfield_ddl and fid in allowed_ddl_fields:
                 meta = meta_by_id.get(fid) or {}
-                schema_type = (meta.get("schema") or {}).get("type")
+                schema_type = (meta.get("schema") or {}).get("type") if isinstance(meta.get("schema"), dict) else None
                 sql_type = infer_sql_type(schema_type, norm_val)
                 if sql_type == "DOUBLE PRECISION":
                     if isinstance(norm_val, int) and not isinstance(norm_val, bool):
@@ -553,11 +716,17 @@ def transform_issue_batch(
                     val = dynamic_cols[fid]
                     dynamic_cols[fid] = val.isoformat() if isinstance(val, datetime) else str(val)
 
+        assignee_id = _strip_nul(assignee.get("accountId"))
         assignee_name = _strip_nul(assignee.get("displayName"))
+        reporter_id = _strip_nul(reporter.get("accountId"))
         reporter_name = _strip_nul(reporter.get("displayName"))
         if active_salt:
+            if assignee_id is not None:
+                assignee_id = _hash_pii(str(assignee_id), active_salt)
             if assignee_name is not None:
                 assignee_name = _hash_pii(str(assignee_name), active_salt)
+            if reporter_id is not None:
+                reporter_id = _hash_pii(str(reporter_id), active_salt)
             if reporter_name is not None:
                 reporter_name = _hash_pii(str(reporter_name), active_salt)
 
@@ -574,20 +743,24 @@ def transform_issue_batch(
 
         issue_row: dict[str, Any] = {
             "issue_id": issue_id,
-            "issue_key": _strip_nul(issue_key),
+            "issue_key": issue_key,
             "project_key": _strip_nul(str(project.get("key") or "")),
             "project_name": _strip_nul(project.get("name")),
             "issue_type": _strip_nul(issuetype.get("name")),
             "is_subtask": bool(issuetype.get("subtask", False)),
             "status_name": _strip_nul(status.get("name")),
-            "status_category": _strip_nul((status.get("statusCategory") or {}).get("name")),
+            "status_category": _strip_nul(status_cat.get("name")),
             "priority_name": _strip_nul(priority.get("name")),
             "resolution_name": _strip_nul(resolution.get("name")),
             "summary": None if exclude_free_text else _strip_nul(fields.get("summary")),
-            "description_text": None if exclude_free_text else extract_adf_text(fields.get("description")),
-            "assignee_account_id": _strip_nul(assignee.get("accountId")),
+            "description_text": (
+                None
+                if exclude_free_text
+                else extract_adf_text(fields.get("description"), pii_salt=active_salt)
+            ),
+            "assignee_account_id": assignee_id,
             "assignee_display_name": assignee_name,
-            "reporter_account_id": _strip_nul(reporter.get("accountId")),
+            "reporter_account_id": reporter_id,
             "reporter_display_name": reporter_name,
             "parent_key": _strip_nul(parent.get("key")),
             "sprint_id": active_sprint_id,
@@ -610,27 +783,39 @@ def transform_issue_batch(
                     now,
                     exclude_free_text=exclude_free_text,
                     hash_user_pii=hash_user_pii,
-                    pii_salt=pii_salt,
+                    pii_salt=active_salt,
+                    free_text_fields=free_text_custom_fids,
+                    user_fields=user_custom_fids,
                 )
             )
 
         for wl in worklogs:
-            wl_id = str(wl.get("id") or "")
+            if not isinstance(wl, dict):
+                continue
+            wl_id = _strip_nul(str(wl.get("id") or ""))
             if not wl_id:
                 continue
-            wl_author = wl.get("author") or {}
+            wl_author = wl.get("author") if isinstance(wl.get("author"), dict) else {}
+            wl_author_id = _strip_nul(wl_author.get("accountId"))
             wl_author_name = _strip_nul(wl_author.get("displayName"))
-            if active_salt and wl_author_name is not None:
-                wl_author_name = _hash_pii(str(wl_author_name), active_salt)
+            if active_salt:
+                if wl_author_id is not None:
+                    wl_author_id = _hash_pii(str(wl_author_id), active_salt)
+                if wl_author_name is not None:
+                    wl_author_name = _hash_pii(str(wl_author_name), active_salt)
             batch.worklogs.append(
                 {
                     "worklog_id": f"{stable_ref}:{wl_id}",
                     "issue_id": issue_id,
-                    "issue_key": _strip_nul(issue_key),
-                    "author_account_id": _strip_nul(wl_author.get("accountId")),
+                    "issue_key": issue_key,
+                    "author_account_id": wl_author_id,
                     "author_display_name": wl_author_name,
-                    "time_spent_seconds": int(wl.get("timeSpentSeconds") or 0),
-                    "comment_text": None if exclude_free_text else extract_adf_text(wl.get("comment")),
+                    "time_spent_seconds": _safe_int(wl.get("timeSpentSeconds"), 0) or 0,
+                    "comment_text": (
+                        None
+                        if exclude_free_text
+                        else extract_adf_text(wl.get("comment"), pii_salt=active_salt)
+                    ),
                     "started_at": parse_jira_timestamp(wl.get("started")),
                     "updated_at": parse_jira_timestamp(wl.get("updated")),
                     "synced_at": now,
@@ -639,31 +824,36 @@ def transform_issue_batch(
 
         if include_jsm_slas:
             for sla in slas:
+                if not isinstance(sla, dict):
+                    continue
                 sla_id = _strip_nul(str(sla.get("id") or sla.get("name") or ""))
                 sla_name = _strip_nul(str(sla.get("name") or sla_id))
                 ongoing = sla.get("ongoingCycle")
-                completed = list(sla.get("completedCycles") or [])
+                raw_completed = sla.get("completedCycles")
+                completed = [c for c in raw_completed if isinstance(c, dict)] if isinstance(raw_completed, list) else []
                 cycles: list[tuple[int, bool, dict[str, Any]]] = [
                     (idx, True, cyc) for idx, cyc in enumerate(completed)
                 ]
                 if isinstance(ongoing, dict):
                     cycles.append((len(completed), False, ongoing))
                 for cyc_idx, is_completed, cyc in cycles:
-                    elapsed_ms = (cyc.get("elapsedTime") or {}).get("millis")
-                    goal_ms = (cyc.get("goalDuration") or {}).get("millis")
+                    elapsed_obj = cyc.get("elapsedTime") if isinstance(cyc.get("elapsedTime"), dict) else {}
+                    goal_obj = cyc.get("goalDuration") if isinstance(cyc.get("goalDuration"), dict) else {}
+                    start_obj = cyc.get("startTime") if isinstance(cyc.get("startTime"), dict) else {}
+                    stop_obj = cyc.get("stopTime") if isinstance(cyc.get("stopTime"), dict) else {}
                     batch.jsm_sla_cycles.append(
                         {
                             "sla_cycle_id": f"{stable_ref}:{sla_id}:{cyc_idx}",
                             "issue_id": issue_id,
-                            "issue_key": _strip_nul(issue_key),
+                            "issue_key": issue_key,
                             "sla_name": sla_name,
                             "is_completed": is_completed,
                             "breached": bool(cyc.get("breached", False)),
                             "paused": bool(cyc.get("paused", False)),
-                            "elapsed_millis": int(elapsed_ms) if elapsed_ms is not None else None,
-                            "goal_millis": int(goal_ms) if goal_ms is not None else None,
-                            "start_time": parse_jira_timestamp((cyc.get("startTime") or {}).get("iso8601")),
-                            "stop_time": parse_jira_timestamp((cyc.get("stopTime") or {}).get("iso8601")),
+                            "elapsed_millis": _safe_int(elapsed_obj.get("millis")),
+                            "goal_millis": _safe_int(goal_obj.get("millis")),
+                            "start_time": parse_jira_timestamp(start_obj.get("iso8601")),
+                            "stop_time": parse_jira_timestamp(stop_obj.get("iso8601")),
                             "synced_at": now,
                         }
                     )

@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 
 from jirapipe.destinations.parquet import (
     TABLE_PKS,
+    _normalize_utc,
     _safe_partition_key,
     merge_arrow_tables,
     rows_to_aligned_arrow_table,
@@ -67,29 +68,38 @@ class S3ParquetDestination:
                 fs_kwargs["region"] = region
             if endpoint_url:
                 ep = endpoint_url.strip()
-                parsed_ep = urlparse(ep)
-                if "@" in parsed_ep.netloc or parsed_ep.username is not None or parsed_ep.password is not None:
+                parsed_ep = urlparse(ep if "://" in ep else f"https://{ep}")
+                if (
+                    "@" in parsed_ep.netloc
+                    or "@" in ep
+                    or parsed_ep.username is not None
+                    or parsed_ep.password is not None
+                ):
                     raise ValueError("S3 endpoint_url must not contain embedded userinfo credentials.")
-                if ep.startswith("http://"):
-                    fs_kwargs["scheme"] = "http"
-                    ep = ep[len("http://") :]
-                elif ep.startswith("https://"):
-                    fs_kwargs["scheme"] = "https"
-                    ep = ep[len("https://") :]
-                fs_kwargs["endpoint_override"] = ep.rstrip("/")
+                scheme = parsed_ep.scheme.lower()
+                if scheme not in ("http", "https"):
+                    raise ValueError(f"Unsupported S3 endpoint_url scheme '{parsed_ep.scheme}'.")
+                if not parsed_ep.netloc:
+                    raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
+                fs_kwargs["scheme"] = scheme
+                override = parsed_ep.netloc + (parsed_ep.path.rstrip("/") if parsed_ep.path else "")
+                fs_kwargs["endpoint_override"] = override
                 # Force virtual/path-style safe behavior for R2/MinIO endpoints
                 fs_kwargs["force_virtual_addressing"] = False
             self.fs = pafs.S3FileSystem(**fs_kwargs)
 
-        self._staging_dir = Path(tempfile.mkdtemp(prefix="jirapipe-s3-"))
+        self._staging_dir: Path | None = None
         self._chunk_seq = 0
         self._staged_targets: dict[str, tuple[str, list[Path]]] = {}
+        self._latest_issue_target: dict[str, str] = {}
 
     def close(self) -> None:
         """Clean up local temporary staging directory."""
         self._staged_targets.clear()
-        if self._staging_dir.exists():
+        self._latest_issue_target.clear()
+        if self._staging_dir is not None and self._staging_dir.exists():
             shutil.rmtree(self._staging_dir, ignore_errors=True)
+        self._staging_dir = None
 
     def __enter__(self) -> "S3ParquetDestination":
         return self
@@ -157,7 +167,7 @@ class S3ParquetDestination:
     ) -> None:
         state = self._load_state()
         entry: dict[str, Any] = {
-            "watermark_utc": watermark_utc.astimezone(timezone.utc).isoformat(),
+            "watermark_utc": _normalize_utc(watermark_utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "last_run_issues": synced_issues,
         }
@@ -176,6 +186,8 @@ class S3ParquetDestination:
     def _stage_chunk(self, rel_target: str, pk: str, rows: list[dict[str, Any]]) -> int:
         if not rows:
             return 0
+        if self._staging_dir is None:
+            self._staging_dir = Path(tempfile.mkdtemp(prefix="jirapipe-s3-"))
         self._chunk_seq += 1
         chunk_path = self._staging_dir / f"chunk-{self._chunk_seq:06d}.parquet"
         table = rows_to_aligned_arrow_table(rows)
@@ -186,9 +198,9 @@ class S3ParquetDestination:
 
     def _prune_moved_issues_from_other_partitions(
         self,
-        ids_by_obj_path: dict[str, set[str]],
+        winning_obj_by_id: dict[str, str],
     ) -> None:
-        if not ids_by_obj_path:
+        if not winning_obj_by_id:
             return
         issues_prefix = self._object_path("issues")
         info = self.fs.get_file_info(issues_prefix)
@@ -200,10 +212,9 @@ class S3ParquetDestination:
                 continue
             if not entry.path.endswith("/part-00000.parquet") or "/project=" not in entry.path:
                 continue
-            ids_to_remove: set[str] = set()
-            for target_obj, id_set in ids_by_obj_path.items():
-                if target_obj != entry.path:
-                    ids_to_remove.update(id_set)
+            ids_to_remove = {
+                iid for iid, win_obj in winning_obj_by_id.items() if win_obj != entry.path
+            }
             if not ids_to_remove:
                 continue
             table = self._read_remote_parquet(entry.path)
@@ -224,13 +235,26 @@ class S3ParquetDestination:
 
         if batch.issues:
             if self.partition_issues_by_project:
-                by_proj: dict[str, list[dict[str, Any]]] = {}
+                latest_rows_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+                passthrough_rows: list[tuple[str, dict[str, Any]]] = []
                 for row in batch.issues:
                     pkey = _safe_partition_key(row.get("project_key"))
-                    by_proj.setdefault(pkey, []).append(row)
-                written = 0
-                for pkey, rows in by_proj.items():
                     rel = f"issues/project={pkey}/part-00000.parquet"
+                    iid = str(row.get("issue_id") or "")
+                    if iid:
+                        latest_rows_by_id[iid] = (rel, row)
+                        self._latest_issue_target[iid] = rel
+                    else:
+                        passthrough_rows.append((rel, row))
+
+                by_target: dict[str, list[dict[str, Any]]] = {}
+                for _, (rel, row) in latest_rows_by_id.items():
+                    by_target.setdefault(rel, []).append(row)
+                for rel, row in passthrough_rows:
+                    by_target.setdefault(rel, []).append(row)
+
+                written = 0
+                for rel, rows in by_target.items():
                     written += self._stage_chunk(rel, "issue_id", rows)
                 counts["issues"] = written
             else:
@@ -247,7 +271,10 @@ class S3ParquetDestination:
 
     def finalize(self) -> None:
         """Compact staged local chunks with remote S3 Parquet targets once per entity/partition."""
-        ids_by_issue_obj: dict[str, set[str]] = {}
+        winning_obj_by_id = {
+            iid: self._object_path(rel) for iid, rel in self._latest_issue_target.items()
+        }
+        winning_rel_by_id = dict(self._latest_issue_target)
         try:
             for rel_target, (pk, chunk_paths) in self._staged_targets.items():
                 obj_path = self._object_path(rel_target)
@@ -255,14 +282,17 @@ class S3ParquetDestination:
                 incoming_rows: list[dict[str, Any]] = []
                 for cp in chunk_paths:
                     incoming_rows.extend(pq.read_table(cp).to_pylist())
+                if self.partition_issues_by_project and rel_target.startswith("issues/project="):
+                    incoming_rows = [
+                        r for r in incoming_rows
+                        if not r.get("issue_id") or winning_rel_by_id.get(str(r.get("issue_id"))) == rel_target
+                    ]
+                    if not incoming_rows and existing_table is None:
+                        continue
                 merged = merge_arrow_tables(existing_table, incoming_rows, pk)
                 if merged is not None:
                     self._write_remote_parquet(obj_path, merged)
-                if self.partition_issues_by_project and rel_target.startswith("issues/project="):
-                    ids_by_issue_obj[obj_path] = {
-                        str(r.get("issue_id") or "") for r in incoming_rows if r.get("issue_id")
-                    }
-            if self.partition_issues_by_project and ids_by_issue_obj:
-                self._prune_moved_issues_from_other_partitions(ids_by_issue_obj)
+            if self.partition_issues_by_project and winning_obj_by_id:
+                self._prune_moved_issues_from_other_partitions(winning_obj_by_id)
         finally:
             self.close()

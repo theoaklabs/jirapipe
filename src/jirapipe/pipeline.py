@@ -15,7 +15,11 @@ from zoneinfo import ZoneInfo
 
 from jirapipe.jira_client import JiraClient
 from jirapipe.license import LicenseEntitlements
-from jirapipe.transform import SyncBatch, transform_issue_batch
+from jirapipe.transform import (
+    SyncBatch,
+    select_promoted_custom_fields,
+    transform_issue_batch,
+)
 
 _PROJECT_KEY_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,63}\Z")
 _ORDER_BY_RE = re.compile(r"(?i)\border\s+by\b")
@@ -61,8 +65,58 @@ def _extract_site_host(source_key: str) -> str:
     return (parsed.hostname or "").rstrip(".").lower()
 
 
+def _validate_jql_filter(jql_filter: str) -> str:
+    """Validate balanced parentheses and reject unquoted ORDER BY outside string literals."""
+    cleaned = jql_filter.strip()
+    depth = 0
+    in_quote: str | None = None
+    unquoted_parts: list[str] = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                if i + 1 < n and cleaned[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+                unquoted_parts.append(" ")
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            unquoted_parts.append(" ")
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Custom --jql filter has unbalanced parentheses.")
+        unquoted_parts.append(ch)
+        i += 1
+    if in_quote is not None:
+        raise ValueError("Custom --jql filter has an unterminated string literal.")
+    if depth != 0:
+        raise ValueError("Custom --jql filter has unbalanced parentheses.")
+    unquoted_text = "".join(unquoted_parts)
+    if _ORDER_BY_RE.search(unquoted_text):
+        raise ValueError(
+            "Custom --jql filter must not include ORDER BY; JiraPipe appends ORDER BY updated ASC automatically."
+        )
+    return cleaned
+
+
 def format_jql_watermark(watermark_utc: datetime, tz_name: str, overlap_minutes: int = 5) -> str:
-    """Format a UTC watermark minus overlap buffer into Jira JQL 'YYYY-MM-DD HH:MM' in user TZ."""
+    """Format a UTC watermark minus overlap buffer into Jira JQL 'YYYY-MM-DD HH:MM' in user TZ.
+
+    Automatically widens the overlap buffer during DST fall-back windows to avoid skipping issues.
+    """
     aware_wm = (
         watermark_utc.replace(tzinfo=timezone.utc)
         if watermark_utc.tzinfo is None
@@ -77,6 +131,14 @@ def format_jql_watermark(watermark_utc: datetime, tz_name: str, overlap_minutes:
             file=sys.stderr,
         )
         tz = timezone.utc
+
+    # Widen overlap during fall-back DST transitions where local wall-clock times repeat.
+    off_before = (shifted_utc - timedelta(hours=2)).astimezone(tz).utcoffset()
+    off_after = (shifted_utc + timedelta(hours=2)).astimezone(tz).utcoffset()
+    if off_before is not None and off_after is not None and off_before > off_after:
+        extra = off_before - off_after
+        shifted_utc = shifted_utc - extra
+
     local_dt = shifted_utc.astimezone(tz)
     return local_dt.strftime("%Y-%m-%d %H:%M")
 
@@ -94,14 +156,11 @@ def build_incremental_jql(
         quoted = ", ".join(f'"{p}"' for p in proj_list)
         clauses.append(f"project in ({quoted})")
     if jql_filter and jql_filter.strip():
-        cleaned_jql = jql_filter.strip()
-        if _ORDER_BY_RE.search(cleaned_jql):
-            raise ValueError(
-                "Custom --jql filter must not include ORDER BY; JiraPipe appends ORDER BY updated ASC automatically."
-            )
+        cleaned_jql = _validate_jql_filter(jql_filter)
         clauses.append(f"({cleaned_jql})")
-    if since_days is not None and since_days <= 0:
-        raise ValueError("--since-days must be a positive integer.")
+    if since_days is not None:
+        if isinstance(since_days, bool) or since_days <= 0:
+            raise ValueError("--since-days must be a positive integer.")
     if watermark_utc is not None:
         since_str = format_jql_watermark(watermark_utc, tz_name)
         clauses.append(f'updated >= "{since_str}"')
@@ -153,16 +212,25 @@ def run_sync(
     pii_salt: str | None = None,
 ) -> SyncResult:
     """Run an incremental (or full) Jira Cloud sync respecting license entitlements."""
-    if since_days is not None and since_days <= 0:
+    if since_days is not None and (isinstance(since_days, bool) or since_days <= 0):
         raise ValueError("--since-days must be a positive integer.")
     if max_runtime_minutes is not None:
-        if not math.isfinite(max_runtime_minutes) or max_runtime_minutes <= 0:
+        if (
+            isinstance(max_runtime_minutes, bool)
+            or not math.isfinite(max_runtime_minutes)
+            or max_runtime_minutes <= 0
+        ):
             raise ValueError("--max-runtime-minutes must be a finite positive number.")
+
+    if client.cloud_id:
+        client.verify_cloud_id_binding()
 
     proj_list = validate_project_keys(projects)
     norm_site = client.site_url.rstrip("/").lower()
     raw_site = client.site_url.rstrip("/")
     scope_tail = [",".join(proj_list) or "ALL"]
+    if client.cloud_id:
+        scope_tail.append(f"cloud:{client.cloud_id}")
     if jql_filter and jql_filter.strip():
         scope_tail.append(f"jql:{jql_filter.strip()}")
     source_key = "::".join([norm_site, *scope_tail])
@@ -171,9 +239,11 @@ def run_sync(
 
     # Multi-site destination guard: never allow two Jira sites to silently share one destination namespace.
     list_keys_fn = getattr(destination, "list_source_keys", None)
+    existing_keys: list[str] = []
     if callable(list_keys_fn):
-        for existing_key in list_keys_fn():
-            existing_host = _extract_site_host(str(existing_key))
+        existing_keys = [str(k) for k in list_keys_fn()]
+        for existing_key in existing_keys:
+            existing_host = _extract_site_host(existing_key)
             if existing_host and current_host and existing_host != current_host:
                 raise ValueError(
                     f"Destination already contains state for Jira site '{existing_host}'. "
@@ -194,6 +264,22 @@ def run_sync(
     )
     effective_state_tier = str(persisted_tier) if is_free_over_paid else entitlements.tier
 
+    prior_watermark = destination.get_watermark(source_key)
+    if prior_watermark is None and legacy_source_key:
+        prior_watermark = destination.get_watermark(legacy_source_key)
+
+    prior_partial_issues = 0
+    if (
+        not full_refresh
+        and not is_free_to_paid
+        and isinstance(state_meta, dict)
+        and state_meta.get("is_partial")
+    ):
+        try:
+            prior_partial_issues = max(0, int(state_meta.get("partial_issues") or 0))
+        except (TypeError, ValueError):
+            prior_partial_issues = 0
+
     if full_refresh:
         watermark = None
     elif is_free_to_paid:
@@ -203,12 +289,11 @@ def run_sync(
         )
         watermark = None
     else:
-        watermark = destination.get_watermark(source_key)
-        if watermark is None and legacy_source_key:
-            watermark = destination.get_watermark(legacy_source_key)
+        watermark = prior_watermark
 
     tz_name = client.get_myself_timezone()
     fields_meta = client.get_fields()
+    allowed_custom_fields = select_promoted_custom_fields(fields_meta, max_custom_field_columns)
     jql = build_incremental_jql(
         proj_list,
         watermark,
@@ -243,6 +328,7 @@ def run_sync(
             "is_partial": is_partial,
             "since_days": since_days,
             "site_host": current_host,
+            "partial_issues": (prior_partial_issues + issues_fetched) if is_partial else 0,
         }
 
     def flush(entries: list[dict]) -> None:
@@ -254,7 +340,8 @@ def run_sync(
             for entry in entries:
                 issue = entry["issue"]
                 key = str(issue.get("key") or "")
-                pkey = str(((issue.get("fields") or {}).get("project") or {}).get("key") or "").upper()
+                proj_obj = (issue.get("fields") or {}).get("project")
+                pkey = str((proj_obj if isinstance(proj_obj, dict) else {}).get("key") or "").upper()
                 if not key:
                     continue
                 if jsm_project_keys is not None and pkey and pkey not in jsm_project_keys:
@@ -278,6 +365,7 @@ def run_sync(
             exclude_free_text=exclude_free_text,
             hash_user_pii=hash_user_pii,
             pii_salt=pii_salt,
+            allowed_custom_fields=allowed_custom_fields,
         )
         written = destination.write_batch(batch)
         for tbl, n in written.items():
@@ -301,11 +389,14 @@ def run_sync(
             )
 
     for issue in client.iter_issues_jql(jql, expand_changelog=want_history, page_size=min(100, batch_size)):
+        if (
+            entitlements.max_issues is not None
+            and (prior_partial_issues + issues_fetched) >= entitlements.max_issues
+        ):
+            truncated = True
+            break
         if deadline is not None and issues_fetched > 0 and time.monotonic() >= deadline:
             timed_out = True
-            break
-        if entitlements.max_issues is not None and issues_fetched >= entitlements.max_issues:
-            truncated = True
             break
 
         issues_fetched += 1
@@ -313,7 +404,8 @@ def run_sync(
         histories = (
             client.get_full_changelog(issue_ref, issue.get("changelog")) if want_history else []
         )
-        wl_obj = (issue.get("fields") or {}).get("worklog")
+        fields_obj = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
+        wl_obj = fields_obj.get("worklog")
         worklogs = (
             client.get_full_worklogs(issue_ref, wl_obj)
             if isinstance(wl_obj, dict)
@@ -340,7 +432,26 @@ def run_sync(
     if callable(finalize_fn):
         finalize_fn()
 
-    skip_save_for_free_over_paid = is_free_over_paid and since_days is not None
+    # Persist site ownership marker even if a first run truncates before saving source_key watermark.
+    if truncated and issues_fetched > 0 and callable(list_keys_fn) and not existing_keys:
+        _save_watermark_compat(
+            destination,
+            f"{norm_site}::__site__",
+            datetime(1970, 1, 1, tzinfo=timezone.utc),
+            0,
+            {"tier": entitlements.tier, "is_partial": True, "site_host": current_host},
+        )
+
+    wm_would_regress_paid = (
+        is_free_over_paid
+        and prior_watermark is not None
+        and max_updated is not None
+        and max_updated < prior_watermark
+    )
+    skip_save_for_free_over_paid = (
+        is_free_over_paid
+        and (since_days is not None or full_refresh or timed_out or wm_would_regress_paid)
+    )
     if max_updated is not None and issues_fetched > 0 and not truncated and not skip_save_for_free_over_paid:
         _save_watermark_compat(
             destination,
@@ -356,6 +467,10 @@ def run_sync(
         issues_fetched=issues_fetched,
         truncated_by_tier_limit=truncated,
         counts=total_counts,
-        watermark_utc=watermark if (truncated or skip_save_for_free_over_paid) else max_updated,
+        watermark_utc=(
+            prior_watermark
+            if (truncated or skip_save_for_free_over_paid)
+            else max_updated
+        ),
         timed_out=timed_out,
     )

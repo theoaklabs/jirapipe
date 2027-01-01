@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import math
 import os
 import re
 import sys
+from urllib.parse import unquote, urlparse
 
 import click
 
@@ -23,6 +25,11 @@ _PASSWORD_KEY_RE = re.compile(r"(?i)password\s*=\s*")
 _URI_PASSWORD_RE = re.compile(
     r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]*:)([^/\s]+)(@)"
 )
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_AUTH_HEADER_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}")
+_JSON_PASSWORD_RE = re.compile(r'("password"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
 
 
 def _redact_password_kv(text: str) -> str:
@@ -93,30 +100,77 @@ def _redact_password_kv(text: str) -> str:
     return "".join(out)
 
 
+def _extract_dsn_secrets(dsn: str | None) -> list[str]:
+    if not dsn or "://" not in dsn:
+        return []
+    out: list[str] = []
+    try:
+        pw = urlparse(dsn).password
+    except ValueError:
+        pw = None
+    if pw:
+        out.append(pw)
+        decoded = unquote(pw)
+        if decoded and decoded != pw:
+            out.append(decoded)
+    return out
+
+
 def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None) -> str:
-    """Strip DSN passwords, password= key/value pairs, and configured secret values from error text."""
+    """Strip DSN passwords, PEM keys, auth headers, JSON/kv passwords, and configured secrets."""
     text = str(message)
+    text = _PEM_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "://" in text:
         text = _URI_PASSWORD_RE.sub(r"\1***\3", text)
+    text = _AUTH_HEADER_TOKEN_RE.sub(r"\1 ***", text)
+    text = _JSON_PASSWORD_RE.sub(r"\1***\3", text)
     text = _redact_password_kv(text)
-    candidates = [
+
+    pg_dsn = os.environ.get("POSTGRES_DSN")
+    sf_pem = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PEM")
+    candidates: list[str | None] = [
         os.environ.get("JIRA_API_TOKEN"),
         os.environ.get("FORGE_API_TOKEN"),
-        os.environ.get("POSTGRES_DSN"),
+        pg_dsn,
         os.environ.get("SNOWFLAKE_PASSWORD"),
         os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"),
-        os.environ.get("SNOWFLAKE_PRIVATE_KEY_PEM"),
+        sf_pem,
         os.environ.get("AWS_SECRET_ACCESS_KEY"),
         os.environ.get("AWS_SESSION_TOKEN"),
         os.environ.get("JIRAPIPE_LICENSE_KEY"),
         os.environ.get("JIRAPIPE_PII_SALT"),
     ]
+    candidates.extend(_extract_dsn_secrets(pg_dsn))
+    if sf_pem:
+        candidates.append(sf_pem.replace("\\r\\n", "\n").replace("\\n", "\n"))
+        candidates.append(sf_pem.replace("\n", "\\n"))
+
     if extra_secrets:
-        candidates.extend(extra_secrets)
-    for secret in candidates:
-        if secret and len(secret) >= 4:
-            text = text.replace(secret, "***")
+        for s in extra_secrets:
+            if not s:
+                continue
+            candidates.append(s)
+            if "://" in s:
+                candidates.extend(_extract_dsn_secrets(s))
+            if "BEGIN " in s and "PRIVATE KEY" in s:
+                candidates.append(s.replace("\\r\\n", "\n").replace("\\n", "\n"))
+                candidates.append(s.replace("\n", "\\n"))
+
+    # Replace longer secrets first to avoid partial residue
+    unique_secrets = sorted(
+        {sec for sec in candidates if sec and len(sec) >= 4},
+        key=len,
+        reverse=True,
+    )
+    for secret in unique_secrets:
+        text = text.replace(secret, "***")
     return text
+
+
+def _basic_auth_secret(email: str, api_token: str, auth_mode: str) -> str | None:
+    if auth_mode == "basic" and email and api_token:
+        return base64.b64encode(f"{email}:{api_token}".encode("utf-8")).decode("ascii")
+    return None
 
 
 def _format_error(exc: Exception, extra_secrets: list[str | None] | None = None) -> str:
@@ -189,7 +243,7 @@ def _run_doctor(
     log_http_hosts: bool,
 ) -> None:
     s, e, t = _resolve_jira_auth(site_url, email, api_token, auth_mode=auth_mode)
-    secrets = [t, license_key]
+    secrets: list[str | None] = [t, license_key, _basic_auth_secret(e, t, auth_mode)]
     proj_list = [p.strip() for p in projects.split(",") if p.strip()]
     try:
         entitlements = verify_license_key(license_key, site_url=s)
@@ -201,7 +255,7 @@ def _run_doctor(
             scoped_token=scoped_token,
             auth_mode=auth_mode,
         ) as client:
-            if entitlements.sites and cloud_id and cloud_id.strip():
+            if cloud_id and cloud_id.strip():
                 client.verify_cloud_id_binding()
             report = client.probe_endpoints(
                 projects=proj_list or None,
@@ -209,6 +263,14 @@ def _run_doctor(
             )
     except Exception as exc:
         raise click.ClickException(_format_error(exc, extra_secrets=secrets)) from exc
+
+    # Redact all error/note text before BOTH JSON and plain-text output.
+    for detail in report.get("checks", {}).values():
+        if isinstance(detail, dict):
+            if detail.get("error"):
+                detail["error"] = _redact_secrets(str(detail["error"]), secrets)
+            if detail.get("note"):
+                detail["note"] = _redact_secrets(str(detail["note"]), secrets)
 
     report["license"] = {
         "tier": entitlements.tier,
@@ -224,7 +286,7 @@ def _run_doctor(
         for name, detail in report["checks"].items():
             status = "OK" if detail.get("ok") else "FAIL"
             extra = detail.get("error") or detail.get("note") or ""
-            suffix = f" ({_redact_secrets(str(extra), secrets)})" if extra else ""
+            suffix = f" ({extra})" if extra else ""
             click.echo(f"  {name:<16} {status}{suffix}")
         if log_http_hosts:
             click.echo(
@@ -268,6 +330,7 @@ def audit(
 ) -> None:
     """Estimate trailing-window Jira MAR and connector costs locally (free)."""
     s, e, t = _resolve_jira_auth(site_url, email, api_token, auth_mode=auth_mode)
+    secrets: list[str | None] = [t, _basic_auth_secret(e, t, auth_mode)]
     proj_list = [p.strip() for p in projects.split(",") if p.strip()]
     try:
         with JiraClient(
@@ -281,7 +344,7 @@ def audit(
             )
             hosts = sorted(client.contacted_hosts)
     except Exception as exc:
-        raise click.ClickException(_format_error(exc, extra_secrets=[t])) from exc
+        raise click.ClickException(_format_error(exc, extra_secrets=secrets)) from exc
 
     click.echo(format_audit_report(report, as_json=as_json))
     if log_http_hosts:
@@ -364,8 +427,8 @@ def verify_auth(
 @click.option("--since-days", type=click.IntRange(min=1), default=None, help="Initial backfill lookback window in days (e.g. 14)")
 @click.option("--max-runtime-minutes", type=float, default=None, help="Graceful runtime budget cap (exits 3 on partial pause)")
 @click.option("--max-custom-field-columns", type=click.IntRange(min=0), default=150, show_default=True, help="Max promoted customfield_* columns on issues")
-@click.option("--exclude-free-text", is_flag=True, help="Null summary, description, sprint goal, and worklog comments")
-@click.option("--hash-user-pii", is_flag=True, help="Replace user display names with salted SHA-256 hashes")
+@click.option("--exclude-free-text", is_flag=True, help="Null summary, description, environment, free-text custom fields, sprint goal, and worklog comments")
+@click.option("--hash-user-pii", is_flag=True, help="Replace user names, account IDs, mentions, and user custom fields with salted SHA-256 hashes")
 @click.option("--pii-salt", envvar="JIRAPIPE_PII_SALT", default=None, help="Salt for --hash-user-pii")
 @click.option(
     "--dest",
@@ -439,8 +502,9 @@ def sync(
 ) -> None:
     """Incrementally sync Jira & JSM Cloud into Parquet, S3/R2, Postgres, BigQuery, or Snowflake."""
     s, e, t = _resolve_jira_auth(site_url, email, api_token, auth_mode=auth_mode)
-    secrets = [
+    secrets: list[str | None] = [
         t,
+        _basic_auth_secret(e, t, auth_mode),
         license_key,
         postgres_dsn,
         sf_password,
@@ -451,9 +515,9 @@ def sync(
     if max_runtime_minutes is not None and (
         not math.isfinite(max_runtime_minutes) or max_runtime_minutes <= 0
     ):
-        raise click.UsageError("--max-runtime-minutes must be a finite positive number.")
+        raise click.ClickException("--max-runtime-minutes must be a finite positive number.")
     if hash_user_pii and not (pii_salt and pii_salt.strip()):
-        raise click.UsageError(
+        raise click.ClickException(
             "--hash-user-pii requires a non-empty --pii-salt or JIRAPIPE_PII_SALT."
         )
 
@@ -467,6 +531,18 @@ def sync(
             f"Destination '{dest}' requires a Team or Scale license "
             f"(your '{entitlements.tier}' tier supports: {', '.join(entitlements.allowed_destinations)}). "
             "Free Sandbox supports all destinations up to 1,500 issues."
+        )
+
+    # Validate required destination args BEFORE opening JiraClient / making network calls.
+    if dest == "s3" and not s3_uri:
+        raise click.ClickException("--s3-uri or JIRAPIPE_S3_URI is required for --dest s3.")
+    if dest == "postgres" and not postgres_dsn:
+        raise click.ClickException("--postgres-dsn or POSTGRES_DSN is required for --dest postgres.")
+    if dest == "bigquery" and not bq_project:
+        raise click.ClickException("--bq-project or BQ_PROJECT is required for --dest bigquery.")
+    if dest == "snowflake" and (not sf_account or not sf_user or not sf_database):
+        raise click.ClickException(
+            "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
         )
 
     if entitlements.tier == "free":
@@ -492,7 +568,7 @@ def sync(
             scoped_token=scoped_token,
             auth_mode=auth_mode,
         ) as client:
-            if entitlements.sites and cloud_id and cloud_id.strip():
+            if cloud_id and cloud_id.strip():
                 client.verify_cloud_id_binding()
 
             if dest == "parquet":
@@ -502,28 +578,22 @@ def sync(
                     deferred_compaction=True,
                 )
             elif dest == "s3":
-                if not s3_uri:
-                    raise click.ClickException("--s3-uri or JIRAPIPE_S3_URI is required for --dest s3.")
                 from jirapipe.destinations.s3_parquet import S3ParquetDestination
 
                 destination = S3ParquetDestination(
-                    s3_uri=s3_uri,
+                    s3_uri=str(s3_uri),
                     partition_issues_by_project=partition_by_project,
                     region=aws_region,
                     endpoint_url=s3_endpoint_url,
                 )
             elif dest == "postgres":
-                if not postgres_dsn:
-                    raise click.ClickException("--postgres-dsn or POSTGRES_DSN is required for --dest postgres.")
-                destination = PostgresDestination(postgres_dsn, schema=pg_schema)
+                destination = PostgresDestination(str(postgres_dsn), schema=pg_schema)
             elif dest == "bigquery":
-                if not bq_project:
-                    raise click.ClickException("--bq-project or BQ_PROJECT is required for --dest bigquery.")
                 try:
                     from jirapipe.destinations.bigquery import BigQueryDestination
 
                     destination = BigQueryDestination(
-                        project_id=bq_project,
+                        project_id=str(bq_project),
                         dataset_id=bq_dataset,
                         location=bq_location,
                         deferred_merge=True,
@@ -533,17 +603,13 @@ def sync(
                         'BigQuery dependencies are not installed. Install with: pip install "jirapipe[bigquery]"'
                     ) from exc
             else:
-                if not sf_account or not sf_user or not sf_database:
-                    raise click.ClickException(
-                        "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
-                    )
                 try:
                     from jirapipe.destinations.snowflake import SnowflakeDestination
 
                     destination = SnowflakeDestination(
-                        account=sf_account,
-                        user=sf_user,
-                        database=sf_database,
+                        account=str(sf_account),
+                        user=str(sf_user),
+                        database=str(sf_database),
                         schema=sf_schema,
                         warehouse=sf_warehouse,
                         role=sf_role,

@@ -7,6 +7,7 @@ import ipaddress
 import math
 import random
 import re
+import socket
 import sys
 import threading
 import time
@@ -20,7 +21,10 @@ import httpx
 from jirapipe import __version__
 
 _CLOUD_ID_RE = re.compile(r"\A[a-zA-Z0-9-]{8,128}\Z")
+_NUMERIC_LABEL_RE = re.compile(r"\A(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)\Z")
+_PROJECT_KEY_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,63}\Z")
 _MAX_SUBPAGES = 10_000
+_MAX_EMPTY_JQL_PAGES = 50
 
 
 class JiraApiError(RuntimeError):
@@ -44,10 +48,16 @@ def _validate_cloud_id(cloud_id: str) -> str:
     return cleaned
 
 
-def _validate_site_url(site_url: str) -> str:
+def _check_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, label: str) -> None:
+    target = getattr(ip, "ipv4_mapped", None) or ip
+    if not target.is_global:
+        raise ValueError(f"Jira site_url IP address '{label}' is not permitted.")
+
+
+def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     raw = (site_url or "").strip()
-    if not raw:
-        raise ValueError("Jira site_url must not be empty.")
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError("Jira site_url must not be empty or contain whitespace.")
     parsed = urlparse(raw)
     if parsed.scheme.lower() != "https":
         raise ValueError("Jira site_url must use https:// scheme.")
@@ -55,27 +65,57 @@ def _validate_site_url(site_url: str) -> str:
         raise ValueError("Jira site_url must not contain embedded userinfo credentials.")
     if parsed.query or parsed.fragment or parsed.params:
         raise ValueError("Jira site_url must not contain query parameters or fragments.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Jira site_url has an invalid port.") from exc
+    if port is not None and port != 443:
+        raise ValueError(f"Jira site_url port {port} is not permitted; only HTTPS port 443 is allowed.")
+
     host = (parsed.hostname or "").rstrip(".").lower()
     if not host:
         raise ValueError("Jira site_url must include a valid hostname.")
-    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+        or host.endswith(".arpa")
+    ):
         raise ValueError(f"Jira site_url host '{host}' is not permitted.")
+
+    is_ipv6 = ":" in host
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
-    if ip is not None and (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_unspecified
-        or ip.is_multicast
-        or ip.is_reserved
-    ):
-        raise ValueError(f"Jira site_url IP address '{host}' is not permitted.")
-    port = parsed.port
-    if port is not None and port != 443:
-        return f"https://{host}:{port}"
+
+    if ip is not None:
+        _check_global_ip(ip, host)
+    else:
+        # Block single-label hosts (including decimal/hex/octal integers like 2130706433, 0x7f000001, 0)
+        if "." not in host:
+            raise ValueError(f"Jira site_url host '{host}' is not permitted.")
+        labels = host.split(".")
+        # Block dotted hex/octal/short-form IPv4 encodings (e.g. 127.1, 0177.0.0.1, 0x7f.0.0.1)
+        if all(_NUMERIC_LABEL_RE.match(lbl) for lbl in labels if lbl):
+            raise ValueError(f"Jira site_url host '{host}' is not a valid public hostname.")
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            except socket.gaierror:
+                infos = []
+            for info in infos:
+                addr_str = str(info[4][0]).split("%", 1)[0]
+                try:
+                    resolved_ip = ipaddress.ip_address(addr_str)
+                except ValueError:
+                    continue
+                _check_global_ip(resolved_ip, f"{host} -> {addr_str}")
+
+    if is_ipv6:
+        return f"https://[{host}]"
     return f"https://{host}"
 
 
@@ -115,9 +155,21 @@ def _validate_api_path(path: str) -> str:
         or "://" in path
         or "@" in path
         or "#" in path
+        or "\\" in path
     ):
         raise JiraApiError(f"Refusing unsafe API path: {path!r}")
+    path_only = path.split("?", 1)[0]
+    segments = path_only.split("/")
+    if any(seg in (".", "..") for seg in segments):
+        raise JiraApiError(f"Refusing traversal segment in API path: {path!r}")
     return path
+
+
+def _validate_issue_ref(issue_key: str) -> str:
+    raw = str(issue_key or "").strip()
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or any(ord(ch) < 32 for ch in raw):
+        raise JiraApiError(f"Invalid issue reference: {issue_key!r}")
+    return quote(raw, safe="")
 
 
 def _parse_int(val: Any, default: int) -> int:
@@ -147,6 +199,20 @@ def _raise_for_error(resp: httpx.Response, label: str) -> None:
         raise JiraApiError(f"{label} failed ({resp.status_code}): {resp.text[:300]}")
 
 
+def _validate_projects_local(projects: list[str] | None) -> list[str]:
+    seen: set[str] = set()
+    for raw in projects or []:
+        key = str(raw).strip().upper()
+        if not key:
+            continue
+        if not _PROJECT_KEY_RE.match(key):
+            raise ValueError(
+                f"Invalid Jira project key '{raw}'. Expected uppercase letters, digits, or underscores starting with a letter."
+            )
+        seen.add(key)
+    return sorted(seen)
+
+
 class JiraClient:
     """Jira Cloud REST API v3 client supporting Basic Auth, Bearer tokens, and Scoped Cloud IDs."""
 
@@ -163,7 +229,7 @@ class JiraClient:
         scoped_token: bool = False,
         auth_mode: str = "basic",
     ) -> None:
-        self.site_url = _validate_site_url(site_url)
+        self.site_url = _validate_site_url(site_url, resolve_dns=(transport is None))
         self.max_retries = max_retries
         self._sleep = sleep_fn
         self._timeout = timeout
@@ -227,14 +293,41 @@ class JiraClient:
         parsed_site = urlparse(site_url)
         expected_host = (parsed_site.hostname or "").rstrip(".").lower()
         expected_port = parsed_site.port
+        resp: httpx.Response | None = None
         with httpx.Client(
             base_url=site_url,
             timeout=timeout,
             transport=transport,
             follow_redirects=False,
         ) as probe:
-            resp = probe.get("/_edge/tenant_info")
-            self._record_host(str(resp.url))
+            for attempt in range(self.max_retries + 1):
+                try:
+                    resp = probe.get("/_edge/tenant_info")
+                    self._record_host(str(resp.url))
+                except (httpx.UnsupportedProtocol, httpx.InvalidURL, httpx.TooManyRedirects) as exc:
+                    raise JiraApiError(
+                        f"GET {site_url}/_edge/tenant_info failed ({type(exc).__name__}: {exc})"
+                    ) from exc
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    self._record_host(site_url)
+                    if attempt >= self.max_retries:
+                        raise JiraApiError(
+                            f"GET {site_url}/_edge/tenant_info failed after {self.max_retries + 1} attempts "
+                            f"({type(exc).__name__}: {exc})"
+                        ) from exc
+                    self._sleep(self._compute_backoff(None, attempt))
+                    continue
+                if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                    if attempt >= self.max_retries:
+                        raise JiraApiError(
+                            f"GET {site_url}/_edge/tenant_info failed after {self.max_retries + 1} attempts "
+                            f"(HTTP {resp.status_code}): {resp.text[:200]}"
+                        )
+                    self._sleep(self._compute_backoff(resp, attempt))
+                    continue
+                break
+        if resp is None:
+            raise JiraApiError(f"GET {site_url}/_edge/tenant_info exhausted retries.")
         if 300 <= resp.status_code < 400:
             raise JiraApiError(
                 f"Unexpected redirect ({resp.status_code}) from {site_url}/_edge/tenant_info."
@@ -339,14 +432,29 @@ class JiraClient:
 
             reset_hdr = resp.headers.get("X-RateLimit-Reset")
             if reset_hdr:
+                rs_clean = reset_hdr.strip()
+                parsed_reset: float | None = None
                 try:
-                    reset_val = float(reset_hdr.strip())
+                    reset_val = float(rs_clean)
                     if math.isfinite(reset_val):
+                        if reset_val > 1e12:
+                            reset_val = reset_val / 1000.0
                         delta = reset_val - time.time()
                         if math.isfinite(delta) and delta > 0:
-                            return max(0.5, min(300.0, delta))
+                            parsed_reset = delta
                 except ValueError:
-                    pass
+                    iso_cand = rs_clean[:-1] + "+00:00" if rs_clean.endswith("Z") else rs_clean
+                    try:
+                        dt = datetime.fromisoformat(iso_cand)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                        if math.isfinite(delta) and delta > 0:
+                            parsed_reset = delta
+                    except ValueError:
+                        parsed_reset = None
+                if parsed_reset is not None:
+                    return max(0.5, min(300.0, parsed_reset))
 
         base = min(60.0, 2.0**attempt)
         jitter = random.uniform(0.0, 0.5)
@@ -362,7 +470,9 @@ class JiraClient:
         resp = self._request("GET", "/rest/api/3/field")
         _raise_for_error(resp, "GET /rest/api/3/field")
         data = _parse_json(resp, "GET /rest/api/3/field")
-        return list(data) if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        return [f for f in data if isinstance(f, dict)]
 
     def iter_issues_jql(
         self,
@@ -373,6 +483,7 @@ class JiraClient:
         """Iterate issues from POST /rest/api/3/search/jql using nextPageToken pagination."""
         next_token: str | None = None
         seen_tokens: set[str] = set()
+        empty_pages = 0
         while True:
             payload: dict[str, Any] = {
                 "jql": jql,
@@ -389,15 +500,30 @@ class JiraClient:
             data = _parse_json(resp, "POST /rest/api/3/search/jql")
             if not isinstance(data, dict):
                 raise JiraApiError("POST /rest/api/3/search/jql returned non-object JSON.")
-            issues = data.get("issues") or []
-            for issue in issues:
-                yield issue
+            raw_issues = data.get("issues")
+            if raw_issues is None:
+                issues: list[Any] = []
+            elif isinstance(raw_issues, list):
+                issues = [i for i in raw_issues if isinstance(i, dict)]
+            else:
+                raise JiraApiError("POST /rest/api/3/search/jql returned non-list 'issues' field.")
+
+            if issues:
+                empty_pages = 0
+                for issue in issues:
+                    yield issue
+            else:
+                empty_pages += 1
 
             raw_next = data.get("nextPageToken")
             next_token = str(raw_next) if raw_next else None
             is_last = bool(data.get("isLast", False))
             if is_last or not next_token:
                 break
+            if empty_pages >= _MAX_EMPTY_JQL_PAGES:
+                raise JiraApiError(
+                    f"Jira search pagination returned {_MAX_EMPTY_JQL_PAGES} consecutive empty pages; aborting."
+                )
             if next_token in seen_tokens:
                 raise JiraApiError(
                     "Jira search pagination returned a repeated nextPageToken; aborting to avoid infinite loop."
@@ -410,13 +536,16 @@ class JiraClient:
         inline_changelog: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Return full changelog histories, sub-paginating when inline histories are truncated."""
-        if inline_changelog is not None:
-            histories = list(inline_changelog.get("histories") or [])
-            total = _parse_int(inline_changelog.get("total"), len(histories))
-            if total <= len(histories):
-                return histories
+        inline_histories: list[dict[str, Any]] = []
+        if isinstance(inline_changelog, dict):
+            raw_h = inline_changelog.get("histories")
+            if isinstance(raw_h, list):
+                inline_histories = [h for h in raw_h if isinstance(h, dict)]
+            total = _parse_int(inline_changelog.get("total"), len(inline_histories))
+            if total <= len(inline_histories):
+                return inline_histories
 
-        safe_ref = quote(str(issue_key), safe="")
+        safe_ref = _validate_issue_ref(issue_key)
         all_histories: list[dict[str, Any]] = []
         start_at = 0
         max_results = 100
@@ -430,15 +559,16 @@ class JiraClient:
                 _raise_for_error(resp, f"GET /rest/api/3/issue/{issue_key}/changelog")
             if resp.status_code in (403, 404):
                 print(
-                    f"[JiraPipe] WARNING: Skipping changelog for inaccessible issue '{issue_key}' (HTTP {resp.status_code}).",
+                    f"[JiraPipe] WARNING: Returning partial/inline changelog for issue '{issue_key}' (HTTP {resp.status_code}).",
                     file=sys.stderr,
                 )
-                return []
+                return all_histories if all_histories else inline_histories
             _raise_for_error(resp, f"GET /rest/api/3/issue/{issue_key}/changelog")
             data = _parse_json(resp, f"GET /rest/api/3/issue/{issue_key}/changelog")
             if not isinstance(data, dict):
                 break
-            values = list(data.get("values") or [])
+            raw_vals = data.get("values")
+            values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             all_histories.extend(values)
             total = _parse_int(data.get("total"), len(all_histories))
             if data.get("isLast", False) or len(all_histories) >= total or not values:
@@ -455,13 +585,16 @@ class JiraClient:
         inline_worklog: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Return full issue worklogs, paginating if > inline maxResults."""
-        if inline_worklog is not None:
-            worklogs = list(inline_worklog.get("worklogs") or [])
-            total = _parse_int(inline_worklog.get("total"), len(worklogs))
-            if total <= len(worklogs):
-                return worklogs
+        inline_wls: list[dict[str, Any]] = []
+        if isinstance(inline_worklog, dict):
+            raw_w = inline_worklog.get("worklogs")
+            if isinstance(raw_w, list):
+                inline_wls = [w for w in raw_w if isinstance(w, dict)]
+            total = _parse_int(inline_worklog.get("total"), len(inline_wls))
+            if total <= len(inline_wls):
+                return inline_wls
 
-        safe_ref = quote(str(issue_key), safe="")
+        safe_ref = _validate_issue_ref(issue_key)
         all_worklogs: list[dict[str, Any]] = []
         start_at = 0
         max_results = 100
@@ -475,15 +608,16 @@ class JiraClient:
                 _raise_for_error(resp, f"GET /rest/api/3/issue/{issue_key}/worklog")
             if resp.status_code in (403, 404):
                 print(
-                    f"[JiraPipe] WARNING: Skipping worklogs for inaccessible issue '{issue_key}' (HTTP {resp.status_code}).",
+                    f"[JiraPipe] WARNING: Returning partial/inline worklogs for issue '{issue_key}' (HTTP {resp.status_code}).",
                     file=sys.stderr,
                 )
-                return []
+                return all_worklogs if all_worklogs else inline_wls
             _raise_for_error(resp, f"GET /rest/api/3/issue/{issue_key}/worklog")
             data = _parse_json(resp, f"GET /rest/api/3/issue/{issue_key}/worklog")
             if not isinstance(data, dict):
                 break
-            values = list(data.get("worklogs") or [])
+            raw_vals = data.get("worklogs")
+            values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             all_worklogs.extend(values)
             total = _parse_int(data.get("total"), len(all_worklogs))
             if len(all_worklogs) >= total or not values:
@@ -496,7 +630,7 @@ class JiraClient:
 
     def get_jsm_slas(self, issue_key: str) -> list[dict[str, Any]]:
         """Fetch JSM SLA metrics for a service request; returns [] cleanly for non-JSM issues."""
-        safe_ref = quote(str(issue_key), safe="")
+        safe_ref = _validate_issue_ref(issue_key)
         all_slas: list[dict[str, Any]] = []
         start = 0
         limit = 50
@@ -514,7 +648,8 @@ class JiraClient:
             data = _parse_json(resp, f"GET /rest/servicedeskapi/request/{issue_key}/sla")
             if not isinstance(data, dict):
                 break
-            values = list(data.get("values") or [])
+            raw_vals = data.get("values")
+            values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             all_slas.extend(values)
             if data.get("isLastPage", True) or not values:
                 break
@@ -524,8 +659,11 @@ class JiraClient:
             start = next_start
         return all_slas
 
-    def get_jsm_project_keys(self) -> set[str]:
-        """Fetch Jira Service Management project keys upfront to skip Software projects during SLA lookup."""
+    def get_jsm_project_keys(self) -> set[str] | None:
+        """Fetch Jira Service Management project keys upfront to skip Software projects during SLA lookup.
+
+        Returns empty set() on 404 (JSM not installed). Returns None on 403 (cannot enumerate desks).
+        """
         keys: set[str] = set()
         start = 0
         limit = 50
@@ -537,12 +675,21 @@ class JiraClient:
             )
             if resp.status_code == 401:
                 _raise_for_error(resp, "GET /rest/servicedeskapi/servicedesk")
-            if resp.status_code in (400, 403, 404) or resp.status_code >= 400:
+            if resp.status_code == 404:
+                return set()
+            if resp.status_code == 403:
+                print(
+                    "[JiraPipe] WARNING: Cannot list JSM service desks (HTTP 403); falling back to per-issue SLA probes.",
+                    file=sys.stderr,
+                )
+                return None
+            if resp.status_code >= 400:
                 return set()
             data = _parse_json(resp, "GET /rest/servicedeskapi/servicedesk")
             if not isinstance(data, dict):
                 break
-            values = list(data.get("values") or [])
+            raw_vals = data.get("values")
+            values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             for sd in values:
                 pkey = str(sd.get("projectKey") or "").strip().upper()
                 if pkey:
@@ -598,7 +745,9 @@ class JiraClient:
             if not isinstance(users, list) or not users:
                 break
             active_count += sum(
-                1 for u in users if u.get("accountType") == "atlassian" and u.get("active", True)
+                1
+                for u in users
+                if isinstance(u, dict) and u.get("accountType") == "atlassian" and u.get("active", True)
             )
             if active_count >= max_users:
                 return max_users
@@ -634,13 +783,13 @@ class JiraClient:
             checks["fields"] = {"ok": False, "error": str(exc)}
             ok = False
 
-        # 3. Search JQL probe
+        # 3. Search JQL probe (validate project keys strictly to prevent JQL injection)
         try:
+            proj_list = _validate_projects_local(projects)
             proj_clauses = ""
-            if projects:
-                quoted = ", ".join(f'"{p.strip().upper()}"' for p in projects if p.strip())
-                if quoted:
-                    proj_clauses = f"project in ({quoted}) AND "
+            if proj_list:
+                quoted = ", ".join(f'"{p}"' for p in proj_list)
+                proj_clauses = f"project in ({quoted}) AND "
             jql = f'{proj_clauses}updated >= "1970-01-01 00:00" ORDER BY updated ASC'
             resp = self._request(
                 "POST",
@@ -677,8 +826,15 @@ class JiraClient:
         # 5. Optional JSM Service Desk check
         if include_jsm_slas:
             try:
-                jsm_keys = sorted(self.get_jsm_project_keys())
-                checks["jsm_servicedesk"] = {"ok": True, "jsm_projects": jsm_keys}
+                jsm_keys = self.get_jsm_project_keys()
+                if jsm_keys is None:
+                    checks["jsm_servicedesk"] = {
+                        "ok": True,
+                        "jsm_projects": None,
+                        "note": "Service Desk listing returned HTTP 403; sync will probe SLAs per issue.",
+                    }
+                else:
+                    checks["jsm_servicedesk"] = {"ok": True, "jsm_projects": sorted(jsm_keys)}
             except Exception as exc:
                 checks["jsm_servicedesk"] = {"ok": False, "error": str(exc)}
                 ok = False

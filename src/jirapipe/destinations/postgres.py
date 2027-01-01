@@ -17,7 +17,7 @@ _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
 _TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING"})
 _EXPECTED_PG_TYPE_FAMILIES: dict[str, frozenset[str]] = {
-    "DOUBLE PRECISION": frozenset({"DOUBLE PRECISION", "REAL", "NUMERIC", "INTEGER", "BIGINT"}),
+    "DOUBLE PRECISION": frozenset({"DOUBLE PRECISION", "REAL", "NUMERIC"}),
     "BOOLEAN": frozenset({"BOOLEAN"}),
     "DATE": frozenset({"DATE"}),
     "TIMESTAMPTZ": frozenset({"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}),
@@ -35,6 +35,8 @@ NARROWER_PG_TYPES = {
     "TIMESTAMPTZ",
     "TIMESTAMP WITH TIME ZONE",
     "TIMESTAMP WITHOUT TIME ZONE",
+    "JSONB",
+    "JSON",
 }
 
 BASE_ISSUE_COLUMNS: list[tuple[str, str]] = [
@@ -146,6 +148,10 @@ TABLE_DEFINITIONS: dict[str, tuple[str, list[tuple[str, str]]]] = {
 }
 
 
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 class PostgresDestination:
     """Idempotent Postgres writer using psycopg v3 upserts and customfield_* DDL evolution."""
 
@@ -155,7 +161,11 @@ class PostgresDestination:
         self.dsn = dsn
         self.schema = schema
         self._conn = psycopg.connect(dsn)
-        self.ensure_schema()
+        try:
+            self.ensure_schema()
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         self._conn.close()
@@ -270,16 +280,8 @@ class PostgresDestination:
             wm = row[0]
             upd = row[1]
             return {
-                "watermark_utc": (
-                    (wm.astimezone(timezone.utc) if wm.tzinfo else wm.replace(tzinfo=timezone.utc)).isoformat()
-                    if isinstance(wm, datetime)
-                    else wm
-                ),
-                "updated_at": (
-                    (upd.astimezone(timezone.utc) if upd.tzinfo else upd.replace(tzinfo=timezone.utc)).isoformat()
-                    if isinstance(upd, datetime)
-                    else upd
-                ),
+                "watermark_utc": _normalize_utc(wm).isoformat() if isinstance(wm, datetime) else wm,
+                "updated_at": _normalize_utc(upd).isoformat() if isinstance(upd, datetime) else upd,
                 "last_run_issues": row[2],
                 "tier": row[3],
                 "is_partial": bool(row[4]) if row[4] is not None else False,
@@ -299,7 +301,7 @@ class PostgresDestination:
             if not row or row[0] is None:
                 return None
             dt = row[0]
-            return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return _normalize_utc(dt)
 
     def save_watermark(
         self,
@@ -336,7 +338,7 @@ class PostgresDestination:
                     ).format(sql.Identifier(self.schema)),
                     (
                         source_key,
-                        watermark_utc.astimezone(timezone.utc),
+                        _normalize_utc(watermark_utc),
                         now,
                         synced_issues,
                         tier,
@@ -412,7 +414,6 @@ class PostgresDestination:
     ) -> int:
         if not rows:
             return 0
-        # Deduplicate by PK (keep latest) to prevent Postgres CardinalityViolation in ON CONFLICT DO UPDATE.
         deduped_by_pk: dict[str, dict[str, Any]] = {}
         for row in rows:
             key = row.get(pk)
@@ -448,7 +449,7 @@ class PostgresDestination:
                 pg_type = (col_types or {}).get(col, "")
                 if val is not None:
                     if isinstance(val, datetime):
-                        aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+                        aware = _normalize_utc(val)
                         val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else aware
                     elif isinstance(val, float) and not math.isfinite(val):
                         val = None
@@ -469,13 +470,9 @@ class PostgresDestination:
 
             if batch.issues:
                 base_cols = [c for c, _ in BASE_ISSUE_COLUMNS]
+                # Include all existing customfield_* columns so cleared (None) fields update to NULL.
                 dyn_cols = sorted(
-                    {
-                        k
-                        for row in batch.issues
-                        for k in row.keys()
-                        if CUSTOMFIELD_COL_RE.match(k) and k in existing_issue_cols
-                    }
+                    k for k in existing_issue_cols.keys() if CUSTOMFIELD_COL_RE.match(k)
                 )
                 all_issue_cols = base_cols + dyn_cols
                 counts["issues"] = self._upsert_rows(

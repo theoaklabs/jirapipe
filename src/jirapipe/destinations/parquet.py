@@ -27,6 +27,8 @@ TABLE_PKS: dict[str, str] = {
 }
 
 _SAFE_PART_RE = re.compile(r"[^A-Za-z0-9_-]")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 def _safe_partition_key(raw: Any) -> str:
@@ -37,20 +39,30 @@ def _safe_partition_key(raw: Any) -> str:
     return cleaned or "UNKNOWN"
 
 
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def _arrow_type_family(arrow_type: pa.DataType) -> str | None:
     if pa.types.is_null(arrow_type):
         return None
     if pa.types.is_boolean(arrow_type):
         return "bool"
-    if pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type):
+    if pa.types.is_decimal(arrow_type):
+        return "decimal"
+    if pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type):
         return "number"
     if pa.types.is_timestamp(arrow_type):
-        return "timestamp"
+        if arrow_type.tz is None:
+            return "timestamp_naive"
+        if str(arrow_type.tz).upper() in ("UTC", "+00:00"):
+            return "timestamp_utc"
+        return f"timestamp_tz:{arrow_type.tz}"
     if pa.types.is_date(arrow_type):
         return "date"
     if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
         return "string"
-    return str(arrow_type)
+    return f"other:{arrow_type}"
 
 
 def _py_val_family(val: Any) -> str | None:
@@ -58,12 +70,18 @@ def _py_val_family(val: Any) -> str | None:
         return None
     if isinstance(val, bool):
         return "bool"
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
+        if val < _INT64_MIN or val > _INT64_MAX:
+            return "bigint_overflow"
+        return "number"
+    if isinstance(val, float):
         return "number"
     if isinstance(val, datetime):
-        return "timestamp"
+        return "timestamp_utc"
     if isinstance(val, date):
         return "date"
+    if isinstance(val, (list, dict)):
+        return "complex"
     return "string"
 
 
@@ -71,10 +89,11 @@ def _stringify_value(val: Any) -> str | None:
     if val is None:
         return None
     if isinstance(val, datetime):
-        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
-        return dt.isoformat()
+        return _normalize_utc(val).isoformat()
     if isinstance(val, date):
         return val.isoformat()
+    if isinstance(val, (list, dict)):
+        return json.dumps(val, separators=(",", ":"), sort_keys=True, default=str)
     return str(val)
 
 
@@ -97,8 +116,6 @@ def rows_to_aligned_arrow_table(
             existing_field_map[fld.name] = fld
 
     widen_to_string: set[str] = set()
-    col_families: dict[str, set[str]] = {}
-    all_cols = list(col_names)
     for col in col_names:
         fams: set[str] = set()
         if col in existing_field_map:
@@ -110,30 +127,27 @@ def rows_to_aligned_arrow_table(
             vfam = _py_val_family(val)
             if vfam is not None:
                 fams.add(vfam)
-        col_families[col] = fams
-        if len(fams) > 1:
+        if len(fams) > 1 or "complex" in fams or "bigint_overflow" in fams:
             widen_to_string.add(col)
 
-    # Normalize values row-by-row (naive datetimes -> UTC, incompatible columns -> str)
     normalized_rows: list[dict[str, Any]] = []
     for row in rows:
         out_row: dict[str, Any] = {}
-        for col in all_cols:
+        for col in col_names:
             val = row.get(col)
             if val is None:
                 out_row[col] = None
             elif col in widen_to_string:
                 out_row[col] = _stringify_value(val)
             elif isinstance(val, datetime):
-                out_row[col] = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+                out_row[col] = _normalize_utc(val)
             else:
                 out_row[col] = val
         normalized_rows.append(out_row)
 
-    # Build PyArrow arrays column-by-column so all-null columns respect existing typed schema
     arrays: dict[str, pa.Array] = {}
     num_rows = len(normalized_rows)
-    for col in all_cols:
+    for col in col_names:
         col_vals = [r[col] for r in normalized_rows]
         if col in widen_to_string:
             arrays[col] = pa.array(col_vals, type=pa.string())
@@ -215,12 +229,14 @@ class ParquetDestination:
         self.state_path = self.output_dir / "_jirapipe_state.json"
         self._staging_dir: Path | None = None
         self._chunk_seq = 0
-        # Map relative target path (e.g. "issues/part-00000.parquet") -> (pk, list[staged_chunk_paths])
         self._staged_targets: dict[str, tuple[str, list[Path]]] = {}
+        # Track winning partition per issue_id in write order so same-run moves never delete from both.
+        self._latest_issue_target: dict[str, str] = {}
 
     def close(self) -> None:
         """Clean up any leftover temporary staging directory."""
         self._staged_targets.clear()
+        self._latest_issue_target.clear()
         if self._staging_dir is not None and self._staging_dir.exists():
             shutil.rmtree(self._staging_dir, ignore_errors=True)
         self._staging_dir = None
@@ -265,7 +281,7 @@ class ParquetDestination:
     ) -> None:
         state = self._load_state()
         entry: dict[str, Any] = {
-            "watermark_utc": watermark_utc.astimezone(timezone.utc).isoformat(),
+            "watermark_utc": _normalize_utc(watermark_utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "last_run_issues": synced_issues,
         }
@@ -316,19 +332,18 @@ class ParquetDestination:
 
     def _prune_moved_issues_from_other_partitions(
         self,
-        ids_by_target: dict[str, set[str]],
+        winning_target_by_id: dict[str, str],
     ) -> None:
-        if not ids_by_target:
+        if not winning_target_by_id:
             return
         issues_dir = self.output_dir / "issues"
         if not issues_dir.exists():
             return
         for part_file in sorted(issues_dir.glob("project=*/part-00000.parquet")):
             rel = part_file.relative_to(self.output_dir).as_posix()
-            ids_to_remove: set[str] = set()
-            for target_rel, id_set in ids_by_target.items():
-                if target_rel != rel:
-                    ids_to_remove.update(id_set)
+            ids_to_remove = {
+                iid for iid, win_rel in winning_target_by_id.items() if win_rel != rel
+            }
             if not ids_to_remove:
                 continue
             table = pq.read_table(part_file)
@@ -370,21 +385,35 @@ class ParquetDestination:
 
         if batch.issues:
             if self.partition_issues_by_project:
-                by_proj: dict[str, list[dict[str, Any]]] = {}
+                # Keep only each issue_id's latest row within this batch (by write order).
+                latest_rows_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+                passthrough_rows: list[tuple[str, dict[str, Any]]] = []
                 for row in batch.issues:
                     pkey = _safe_partition_key(row.get("project_key"))
-                    by_proj.setdefault(pkey, []).append(row)
-                written = 0
-                ids_by_target: dict[str, set[str]] = {}
-                for pkey, rows in by_proj.items():
                     rel = f"issues/project={pkey}/part-00000.parquet"
+                    iid = str(row.get("issue_id") or "")
+                    if iid:
+                        latest_rows_by_id[iid] = (rel, row)
+                        self._latest_issue_target[iid] = rel
+                    else:
+                        passthrough_rows.append((rel, row))
+
+                by_target: dict[str, list[dict[str, Any]]] = {}
+                for _, (rel, row) in latest_rows_by_id.items():
+                    by_target.setdefault(rel, []).append(row)
+                for rel, row in passthrough_rows:
+                    by_target.setdefault(rel, []).append(row)
+
+                written = 0
+                batch_winning: dict[str, str] = {}
+                for rel, rows in by_target.items():
                     written += self._write_or_stage(rel, "issue_id", rows)
-                    if not self.deferred_compaction:
-                        ids_by_target[rel] = {
-                            str(r.get("issue_id") or "") for r in rows if r.get("issue_id")
-                        }
+                    for r in rows:
+                        iid = str(r.get("issue_id") or "")
+                        if iid:
+                            batch_winning[iid] = rel
                 if not self.deferred_compaction:
-                    self._prune_moved_issues_from_other_partitions(ids_by_target)
+                    self._prune_moved_issues_from_other_partitions(batch_winning)
                 counts["issues"] = written
             else:
                 counts["issues"] = self._write_or_stage("issues/part-00000.parquet", "issue_id", batch.issues)
@@ -402,7 +431,7 @@ class ParquetDestination:
         """Compact all staged chunks into atomic PK-deduplicated target Parquet files once."""
         if not self._staged_targets:
             return
-        ids_by_issue_target: dict[str, set[str]] = {}
+        winning_targets = dict(self._latest_issue_target)
         try:
             for rel_target, (pk, chunk_paths) in self._staged_targets.items():
                 target_path = self.output_dir / rel_target
@@ -410,14 +439,17 @@ class ParquetDestination:
                 incoming_rows: list[dict[str, Any]] = []
                 for cp in chunk_paths:
                     incoming_rows.extend(pq.read_table(cp).to_pylist())
+                if self.partition_issues_by_project and rel_target.startswith("issues/project="):
+                    incoming_rows = [
+                        r for r in incoming_rows
+                        if not r.get("issue_id") or winning_targets.get(str(r.get("issue_id"))) == rel_target
+                    ]
+                    if not incoming_rows and existing_table is None:
+                        continue
                 merged = merge_arrow_tables(existing_table, incoming_rows, pk)
                 if merged is not None:
                     self._atomic_write_arrow(target_path, merged)
-                if self.partition_issues_by_project and rel_target.startswith("issues/project="):
-                    ids_by_issue_target[rel_target] = {
-                        str(r.get("issue_id") or "") for r in incoming_rows if r.get("issue_id")
-                    }
-            if self.partition_issues_by_project and ids_by_issue_target:
-                self._prune_moved_issues_from_other_partitions(ids_by_issue_target)
+            if self.partition_issues_by_project and winning_targets:
+                self._prune_moved_issues_from_other_partitions(winning_targets)
         finally:
             self.close()

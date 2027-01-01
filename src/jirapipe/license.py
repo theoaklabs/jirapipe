@@ -111,13 +111,21 @@ def _b64url_decode(segment: str) -> bytes:
 
 
 def _extract_host(site_url: str | None) -> str:
-    if not site_url:
+    if not isinstance(site_url, str):
         return ""
-    raw = str(site_url).strip()
-    if not raw:
+    raw = site_url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
         return ""
     parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return ""
+    if parsed.query or parsed.fragment or parsed.params:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port not in (None, 443):
         return ""
     return (parsed.hostname or "").rstrip(".").lower()
 
@@ -205,21 +213,36 @@ def verify_license_key(
 
     sites_list: list[str] = []
     seen_sites: set[str] = set()
-    raw_sites = payload.get("sites")
-    if raw_sites is not None:
-        if not isinstance(raw_sites, list):
-            raise LicenseError("License payload field 'sites' must be a list of hostnames.")
+    if "sites" in payload:
+        raw_sites = payload.get("sites")
+        if not isinstance(raw_sites, list) or not raw_sites:
+            raise LicenseError("License payload field 'sites' must be a non-empty list of hostnames.")
         for entry in raw_sites:
-            host = _extract_host(str(entry))
-            if host and host not in seen_sites:
+            if not isinstance(entry, str) or not entry.strip():
+                raise LicenseError("License payload field 'sites' contains an empty or invalid entry.")
+            host = _extract_host(entry)
+            if not host:
+                raise LicenseError(f"License payload field 'sites' contains invalid host '{entry}'.")
+            if host not in seen_sites:
                 seen_sites.add(host)
                 sites_list.append(host)
-    raw_site = payload.get("site")
-    if raw_site:
-        host = _extract_host(str(raw_site))
-        if host and host not in seen_sites:
+    if "site" in payload:
+        raw_site = payload.get("site")
+        if not isinstance(raw_site, str) or not raw_site.strip():
+            raise LicenseError("License payload field 'site' must be a non-empty hostname string.")
+        host = _extract_host(raw_site)
+        if not host:
+            raise LicenseError(f"License payload field 'site' contains invalid host '{raw_site}'.")
+        if host not in seen_sites:
             seen_sites.add(host)
             sites_list.append(host)
+
+    cfg = TIER_MATRIX[tier]
+    max_sites = cfg["max_sites"]  # type: ignore[assignment]
+    if max_sites is not None and len(sites_list) > int(max_sites):
+        raise LicenseError(
+            f"License key lists {len(sites_list)} sites, exceeding '{tier}' tier limit of {max_sites}."
+        )
 
     licensed_sites = tuple(sites_list)
     licensed_site = licensed_sites[0] if licensed_sites else None
@@ -231,7 +254,6 @@ def verify_license_key(
                 f"License key is scoped to site(s) {', '.join(licensed_sites)}, not '{actual_host or site_url}'."
             )
 
-    cfg = TIER_MATRIX[tier]
     days_left = max(0, int((expires_dt - check_now).total_seconds() // 86400))
     fingerprint = hashlib.sha256(cleaned_key_ascii).hexdigest()[:16]
     return LicenseEntitlements(
@@ -247,6 +269,6 @@ def verify_license_key(
         allowed_destinations=cfg["allowed_destinations"],  # type: ignore[arg-type]
         days_until_expiry=days_left,
         sites=licensed_sites,
-        max_sites=cfg["max_sites"],  # type: ignore[arg-type]
+        max_sites=max_sites,  # type: ignore[arg-type]
         license_fingerprint=fingerprint,
     )

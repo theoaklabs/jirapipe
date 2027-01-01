@@ -71,12 +71,13 @@ def run_audit(
     max_issues: int | None = None,
 ) -> AuditReport:
     """Inspect trailing-window Jira Cloud activity and estimate MAR / connector spend."""
-    if days < 1 or days > 3650:
-        raise ValueError("days must be between 1 and 3650.")
-    if max_issues is not None and max_issues < 1:
+    if isinstance(days, bool) or days < 1 or days > 3650:
+        raise ValueError("days must be an integer between 1 and 3650.")
+    if max_issues is not None and (isinstance(max_issues, bool) or max_issues < 1):
         raise ValueError("max_issues must be a positive integer.")
 
-    fields_meta = client.get_fields()
+    raw_fields = client.get_fields()
+    fields_meta = [f for f in raw_fields if isinstance(f, dict)]
     custom_fields_count = sum(
         1 for f in fields_meta if str(f.get("id") or "").startswith("customfield_")
     )
@@ -97,6 +98,8 @@ def run_audit(
     truncated = False
 
     for issue in client.iter_issues_jql(jql, expand_changelog=True, page_size=100):
+        if not isinstance(issue, dict):
+            continue
         if max_issues is not None and issues_count >= max_issues:
             truncated = True
             break
@@ -104,15 +107,21 @@ def run_audit(
         issue_ref = str(issue.get("id") or issue.get("key") or "")
         histories = client.get_full_changelog(issue_ref, issue.get("changelog"))
         for hist in histories:
+            if not isinstance(hist, dict):
+                continue
             hist_ts = parse_jira_timestamp(hist.get("created"))
             if hist_ts is not None and hist_ts < cutoff_utc:
                 continue
             changelog_events += 1
-            changelog_items += len(hist.get("items") or [])
+            raw_items = hist.get("items")
+            if isinstance(raw_items, list):
+                changelog_items += sum(1 for it in raw_items if isinstance(it, dict))
 
-        wl_obj = (issue.get("fields") or {}).get("worklog")
+        fields_obj = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
+        wl_obj = fields_obj.get("worklog")
         if isinstance(wl_obj, dict):
-            inline_wls = list(wl_obj.get("worklogs") or [])
+            raw_wls = wl_obj.get("worklogs")
+            inline_wls = [w for w in raw_wls if isinstance(w, dict)] if isinstance(raw_wls, list) else []
             try:
                 wl_total = int(wl_obj.get("total") or 0)
             except (TypeError, ValueError):
@@ -123,6 +132,8 @@ def run_audit(
                 else inline_wls
             )
             for wl in wls:
+                if not isinstance(wl, dict):
+                    continue
                 wl_ts = (
                     parse_jira_timestamp(wl.get("updated"))
                     or parse_jira_timestamp(wl.get("created"))
@@ -132,8 +143,9 @@ def run_audit(
                     continue
                 worklogs_count += 1
 
-    # Conservative Fivetran-style MAR: active issues + expanded field-history rows + worklogs.
-    estimated_mar = issues_count + changelog_items + worklogs_count
+    # Normalize trailing-window MAR to a 30-day monthly run rate when days != 30.
+    raw_mar = issues_count + changelog_items + worklogs_count
+    estimated_mar = round(raw_mar * 30.0 / days) if days != 30 else raw_mar
     estimated_fivetran_usd = estimate_fivetran_monthly_usd(estimated_mar)
 
     alpha_yearly = (
@@ -195,6 +207,11 @@ def format_audit_report(report: AuditReport, as_json: bool = False) -> str:
         )
 
     cap_note = " (capped by --max-issues)" if report.truncated_by_max_issues else ""
+    tier_note = (
+        f"capped sample >= {report.active_issues_30d:,} issues; actual tier may be higher"
+        if report.truncated_by_max_issues
+        else f"based on {report.days}d active issues, full historical backfill may need a higher tier"
+    )
     lines = [
         f"JiraPipe Local MAR & Cost Audit (Trailing {report.days} Days){cap_note}",
         f"  Site:                     {report.site_url}",
@@ -207,13 +224,12 @@ def format_audit_report(report: AuditReport, as_json: bool = False) -> str:
         users_line,
         "",
         "Cost Comparison (Zero-Egress Customer-VPC vs. Hosted Connectors):",
-        f"  Est. Monthly Active Rows: {report.estimated_monthly_mar:,} MAR (steady-state; full backfill spikes higher)",
+        f"  Est. Monthly Active Rows: {report.estimated_monthly_mar:,} MAR (normalized 30d rate; full backfill spikes higher)",
         fivetran_line,
         alphaserve_line,
         (
             f"  JiraPipe Flat VPC Runner: ${report.recommended_jirapipe_monthly_usd}/mo "
-            f"({report.recommended_jirapipe_tier} tier, $0/MAR, unlimited seats; "
-            f"based on {report.days}d active issues, full historical backfill may need a higher tier)"
+            f"({report.recommended_jirapipe_tier} tier, $0/MAR, unlimited seats; {tier_note})"
         ),
     ]
     return "\n".join(lines)

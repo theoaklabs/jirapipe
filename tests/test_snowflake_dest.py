@@ -14,9 +14,9 @@ class FakeSnowflakeCursor:
 
     def execute(self, sql, params=None):
         self.conn.executed.append((sql.strip(), params))
-        if "SELECT column_name" in sql:
+        if "SELECT COLUMN_NAME" in sql:
             self.last_rows = []
-        elif 'SELECT "watermark_utc"' in sql:
+        elif 'SELECT "WATERMARK_UTC"' in sql:
             self.last_rows = [(self.conn.watermark,)] if self.conn.watermark else []
         else:
             self.last_rows = []
@@ -80,10 +80,10 @@ def test_snowflake_destination_deferred_merge_and_ddl():
     dest.finalize()
 
     sqls = [sql for sql, _ in conn.executed]
-    assert any('ADD COLUMN IF NOT EXISTS "customfield_10100" DOUBLE' in s for s in sqls)
-    assert any('MERGE INTO "ANALYTICS"."JIRA"."issues"' in s for s in sqls)
+    assert any('ADD COLUMN IF NOT EXISTS "CUSTOMFIELD_10100" DOUBLE' in s for s in sqls)
+    assert any('MERGE INTO "ANALYTICS"."JIRA"."ISSUES"' in s for s in sqls)
 
     wm = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
     dest.save_watermark("site::ENG", wm, 1)
     all_sqls = [sql for sql, _ in conn.executed]
-    assert any('MERGE INTO "ANALYTICS"."JIRA"."_jirapipe_state"' in s for s in all_sqls)
+    assert any('MERGE INTO "ANALYTICS"."JIRA"."_JIRAPIPE_STATE"' in s for s in all_sqls)

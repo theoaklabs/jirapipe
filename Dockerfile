@@ -8,7 +8,8 @@ LABEL org.opencontainers.image.source="https://github.com/theoaklabs/jirapipe" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/tmp
 
 WORKDIR /app
 

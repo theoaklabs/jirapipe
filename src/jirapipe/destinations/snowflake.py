@@ -6,6 +6,7 @@ import math
 import re
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +136,10 @@ SF_TABLE_SCHEMAS: dict[str, tuple[str, list[tuple[str, str]]]] = {
 }
 
 
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def load_snowflake_private_key_der(
     private_key_path: str | Path | None = None,
     private_key_pem: str | None = None,
@@ -144,7 +149,7 @@ def load_snowflake_private_key_der(
     raw = (
         Path(private_key_path).read_bytes()
         if private_key_path
-        else (private_key_pem or "").replace("\\n", "\n").encode("utf-8")
+        else (private_key_pem or "").replace("\\r\\n", "\n").replace("\\n", "\n").encode("utf-8")
     )
     if not raw.strip():
         raise ValueError("Missing Snowflake private key content.")
@@ -167,13 +172,29 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if val is None:
         return None
     norm_type = (dtype or "VARCHAR").strip().upper()
-    if norm_type in {"DOUBLE", "FLOAT", "NUMBER"}:
+    if norm_type in {"DOUBLE", "FLOAT"}:
         if isinstance(val, bool):
             return None
         try:
             fval = float(val)
             return fval if math.isfinite(fval) else None
         except (TypeError, ValueError):
+            return None
+    if norm_type == "NUMBER" or norm_type.startswith("NUMBER("):
+        if isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        if isinstance(val, Decimal):
+            return val if val.is_finite() else None
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return None
+            return str(val)
+        try:
+            d = Decimal(str(val).strip())
+            return d if d.is_finite() else None
+        except (InvalidOperation, ValueError):
             return None
     if norm_type in {"BIGINT", "INT", "INTEGER"}:
         if isinstance(val, bool):
@@ -208,18 +229,20 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return None
     if norm_type.startswith("TIMESTAMP"):
         if isinstance(val, datetime):
-            aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
-            return aware.isoformat()
+            return _normalize_utc(val).isoformat()
         parsed_ts = parse_jira_timestamp(str(val))
         return parsed_ts.isoformat() if parsed_ts is not None else None
     if isinstance(val, datetime):
-        aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
-        return aware.isoformat()
+        return _normalize_utc(val).isoformat()
     return val if isinstance(val, str) else str(val)
 
 
 class SnowflakeDestination:
-    """Idempotent Snowflake destination with RSA key-pair auth and single-pass MERGE."""
+    """Idempotent Snowflake destination with RSA key-pair auth and single-pass MERGE.
+
+    All identifiers are normalized to UPPERCASE so unquoted SQL starter pack queries
+    work out of the box in Snowflake.
+    """
 
     def __init__(
         self,
@@ -236,8 +259,8 @@ class SnowflakeDestination:
         conn: Any = None,
         deferred_merge: bool = True,
     ) -> None:
-        self.database = _validate_ident(database, "database")
-        self.schema = _validate_ident(schema, "schema")
+        self.database = _validate_ident(database, "database").upper()
+        self.schema = _validate_ident(schema, "schema").upper()
         if warehouse:
             _validate_ident(warehouse, "warehouse")
         if role:
@@ -265,9 +288,9 @@ class SnowflakeDestination:
                 "schema": self.schema,
             }
             if warehouse:
-                connect_kwargs["warehouse"] = warehouse
+                connect_kwargs["warehouse"] = warehouse.upper()
             if role:
-                connect_kwargs["role"] = role
+                connect_kwargs["role"] = role.upper()
             if private_key_path or private_key_pem:
                 connect_kwargs["private_key"] = load_snowflake_private_key_der(
                     private_key_path=private_key_path,
@@ -282,7 +305,11 @@ class SnowflakeDestination:
             self.conn = snowflake.connector.connect(**connect_kwargs)
 
         self._issue_columns: dict[str, str] = {col: dtype for col, dtype in SF_TABLE_SCHEMAS["issues"][1]}
-        self.ensure_schema()
+        try:
+            self.ensure_schema()
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._owns_conn and self.conn is not None:
@@ -294,8 +321,21 @@ class SnowflakeDestination:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _safe_commit(self) -> None:
+        commit_fn = getattr(self.conn, "commit", None)
+        if callable(commit_fn):
+            commit_fn()
+
+    def _safe_rollback(self) -> None:
+        rollback_fn = getattr(self.conn, "rollback", None)
+        if callable(rollback_fn):
+            try:
+                rollback_fn()
+            except Exception:
+                pass
+
     def _fq(self, table_name: str) -> str:
-        return f'"{self.database}"."{self.schema}"."{table_name}"'
+        return f'"{self.database}"."{self.schema}"."{table_name.upper()}"'
 
     def ensure_schema(self) -> None:
         cur = self.conn.cursor()
@@ -303,42 +343,50 @@ class SnowflakeDestination:
             cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.database}"."{self.schema}"')
             for table_name, (pk, cols) in SF_TABLE_SCHEMAS.items():
                 col_defs = ", ".join(
-                    f'"{c}" {dtype}' + (" PRIMARY KEY" if c == pk else "") for c, dtype in cols
+                    f'"{c.upper()}" {dtype}' + (" PRIMARY KEY" if c == pk else "") for c, dtype in cols
                 )
                 cur.execute(f"CREATE TABLE IF NOT EXISTS {self._fq(table_name)} ({col_defs})")
             cur.execute(
                 f"""
-                CREATE TABLE IF NOT EXISTS {self._fq("_jirapipe_state")} (
-                    "source_key" VARCHAR PRIMARY KEY,
-                    "watermark_utc" TIMESTAMP_TZ NOT NULL,
-                    "updated_at" TIMESTAMP_TZ NOT NULL,
-                    "last_run_issues" BIGINT NOT NULL,
-                    "tier" VARCHAR,
-                    "is_partial" BOOLEAN,
-                    "since_days" BIGINT,
-                    "site_host" VARCHAR
+                CREATE TABLE IF NOT EXISTS {self._fq("_JIRAPIPE_STATE")} (
+                    "SOURCE_KEY" VARCHAR PRIMARY KEY,
+                    "WATERMARK_UTC" TIMESTAMP_TZ NOT NULL,
+                    "UPDATED_AT" TIMESTAMP_TZ NOT NULL,
+                    "LAST_RUN_ISSUES" BIGINT NOT NULL,
+                    "TIER" VARCHAR,
+                    "IS_PARTIAL" BOOLEAN,
+                    "SINCE_DAYS" BIGINT,
+                    "SITE_HOST" VARCHAR
                 )
                 """
             )
             for col_name, col_type in (
-                ("tier", "VARCHAR"),
-                ("is_partial", "BOOLEAN"),
-                ("since_days", "BIGINT"),
-                ("site_host", "VARCHAR"),
+                ("TIER", "VARCHAR"),
+                ("IS_PARTIAL", "BOOLEAN"),
+                ("SINCE_DAYS", "BIGINT"),
+                ("SITE_HOST", "VARCHAR"),
             ):
                 cur.execute(
-                    f'ALTER TABLE {self._fq("_jirapipe_state")} ADD COLUMN IF NOT EXISTS "{col_name}" {col_type}'
+                    f'ALTER TABLE {self._fq("_JIRAPIPE_STATE")} ADD COLUMN IF NOT EXISTS "{col_name}" {col_type}'
                 )
             cur.execute(
-                """
-                SELECT column_name, data_type
-                FROM information_schema.columns
-                WHERE table_catalog = %s AND table_schema = %s AND LOWER(table_name) = 'issues'
+                f"""
+                SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE
+                FROM "{self.database}".INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
                 """,
-                (self.database, self.schema),
+                (self.schema, "ISSUES"),
             )
-            for col_name, dtype in cur.fetchall() or []:
-                self._issue_columns[str(col_name).lower()] = str(dtype)
+            for row in cur.fetchall() or []:
+                col_name = str(row[0]).lower()
+                dtype = str(row[1]).upper()
+                if dtype == "NUMBER" and len(row) >= 4 and row[2] is not None and row[3] is not None:
+                    dtype = f"NUMBER({int(row[2])},{int(row[3])})"
+                self._issue_columns[col_name] = dtype
+            self._safe_commit()
+        except Exception:
+            self._safe_rollback()
+            raise
         finally:
             cur.close()
 
@@ -351,16 +399,20 @@ class SnowflakeDestination:
                 sf_type = SQL_TO_SF_TYPE.get(sql_type, "VARCHAR")
                 if col_name not in self._issue_columns:
                     cur.execute(
-                        f'ALTER TABLE {self._fq("issues")} ADD COLUMN IF NOT EXISTS "{col_name}" {sf_type}'
+                        f'ALTER TABLE {self._fq("ISSUES")} ADD COLUMN IF NOT EXISTS "{col_name.upper()}" {sf_type}'
                     )
                     self._issue_columns[col_name] = sf_type
+            self._safe_commit()
+        except Exception:
+            self._safe_rollback()
+            raise
         finally:
             cur.close()
 
     def list_source_keys(self) -> list[str]:
         cur = self.conn.cursor()
         try:
-            cur.execute(f'SELECT "source_key" FROM {self._fq("_jirapipe_state")}')
+            cur.execute(f'SELECT "SOURCE_KEY" FROM {self._fq("_JIRAPIPE_STATE")}')
             return [str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None]
         finally:
             cur.close()
@@ -370,9 +422,9 @@ class SnowflakeDestination:
         try:
             cur.execute(
                 f"""
-                SELECT "watermark_utc", "updated_at", "last_run_issues", "tier", "is_partial", "since_days", "site_host"
-                FROM {self._fq("_jirapipe_state")}
-                WHERE "source_key" = %s
+                SELECT "WATERMARK_UTC", "UPDATED_AT", "LAST_RUN_ISSUES", "TIER", "IS_PARTIAL", "SINCE_DAYS", "SITE_HOST"
+                FROM {self._fq("_JIRAPIPE_STATE")}
+                WHERE "SOURCE_KEY" = %s
                 LIMIT 1
                 """,
                 (source_key,),
@@ -383,16 +435,8 @@ class SnowflakeDestination:
             wm = row[0]
             upd = row[1]
             return {
-                "watermark_utc": (
-                    (wm.astimezone(timezone.utc) if wm.tzinfo else wm.replace(tzinfo=timezone.utc)).isoformat()
-                    if isinstance(wm, datetime)
-                    else wm
-                ),
-                "updated_at": (
-                    (upd.astimezone(timezone.utc) if upd.tzinfo else upd.replace(tzinfo=timezone.utc)).isoformat()
-                    if isinstance(upd, datetime)
-                    else upd
-                ),
+                "watermark_utc": _normalize_utc(wm).isoformat() if isinstance(wm, datetime) else wm,
+                "updated_at": _normalize_utc(upd).isoformat() if isinstance(upd, datetime) else upd,
                 "last_run_issues": row[2],
                 "tier": row[3],
                 "is_partial": bool(row[4]) if row[4] is not None else False,
@@ -406,7 +450,7 @@ class SnowflakeDestination:
         cur = self.conn.cursor()
         try:
             cur.execute(
-                f'SELECT "watermark_utc" FROM {self._fq("_jirapipe_state")} WHERE "source_key" = %s LIMIT 1',
+                f'SELECT "WATERMARK_UTC" FROM {self._fq("_JIRAPIPE_STATE")} WHERE "SOURCE_KEY" = %s LIMIT 1',
                 (source_key,),
             )
             row = cur.fetchone()
@@ -414,7 +458,7 @@ class SnowflakeDestination:
                 return None
             val = row[0]
             if isinstance(val, datetime):
-                return val.astimezone(timezone.utc) if val.tzinfo else val.replace(tzinfo=timezone.utc)
+                return _normalize_utc(val)
             return parse_jira_timestamp(str(val))
         finally:
             cur.close()
@@ -428,7 +472,7 @@ class SnowflakeDestination:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
-        wm_iso = watermark_utc.astimezone(timezone.utc).isoformat()
+        wm_iso = _normalize_utc(watermark_utc).isoformat()
         meta = metadata or {}
         row = {
             "source_key": source_key,
@@ -474,38 +518,44 @@ class SnowflakeDestination:
         if not deduped:
             return 0
 
-        stg_name = f"stg_{table_name}_{uuid.uuid4().hex[:8]}"
-        col_defs = ", ".join(f'"{c}" {dtype}' for c, dtype in cols)
+        stg_name = f"STG_{table_name.upper()}_{uuid.uuid4().hex[:8].upper()}"
+        stg_fq = self._fq(stg_name)
+        pk_up = pk.upper()
+        col_defs = ", ".join(f'"{c.upper()}" {dtype}' for c, dtype in cols)
         col_names = [c for c, _ in cols]
-        col_list = ", ".join(f'"{c}"' for c in col_names)
+        col_list = ", ".join(f'"{c.upper()}"' for c in col_names)
         placeholders = ", ".join(["%s"] * len(col_names))
         non_pk = [c for c in col_names if c != pk]
-        update_set = ", ".join(f'T."{c}" = S."{c}"' for c in non_pk)
-        insert_vals = ", ".join(f'S."{c}"' for c in col_names)
+        update_set = ", ".join(f'T."{c.upper()}" = S."{c.upper()}"' for c in non_pk)
+        insert_vals = ", ".join(f'S."{c.upper()}"' for c in col_names)
         chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
 
         cur = self.conn.cursor()
         try:
-            cur.execute(f'CREATE OR REPLACE TEMPORARY TABLE "{stg_name}" ({col_defs})')
+            cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {stg_fq} ({col_defs})")
             values = [
                 tuple(_serialize_sf_val(r.get(c), dtype) for c, dtype in cols)
                 for r in deduped
             ]
-            insert_sql = f'INSERT INTO "{stg_name}" ({col_list}) VALUES ({placeholders})'
+            insert_sql = f"INSERT INTO {stg_fq} ({col_list}) VALUES ({placeholders})"
             for idx in range(0, len(values), chunk_size):
                 cur.executemany(insert_sql, values[idx : idx + chunk_size])
             cur.execute(
                 f"""
                 MERGE INTO {self._fq(table_name)} AS T
-                USING "{stg_name}" AS S
-                ON T."{pk}" = S."{pk}"
+                USING {stg_fq} AS S
+                ON T."{pk_up}" = S."{pk_up}"
                 WHEN MATCHED THEN UPDATE SET {update_set}
                 WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({insert_vals})
                 """
             )
+            self._safe_commit()
+        except Exception:
+            self._safe_rollback()
+            raise
         finally:
             try:
-                cur.execute(f'DROP TABLE IF EXISTS "{stg_name}"')
+                cur.execute(f"DROP TABLE IF EXISTS {stg_fq}")
             except Exception:
                 pass
             cur.close()

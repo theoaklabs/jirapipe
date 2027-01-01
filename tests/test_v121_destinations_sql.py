@@ -329,9 +329,9 @@ def test_snowflake_ident_chunking_temp_drop_and_serialization():
 
         def execute(self, sql, params=None):
             self.conn.executed.append((sql.strip(), params))
-            if 'SELECT "source_key" FROM' in sql:
+            if 'SELECT "SOURCE_KEY" FROM' in sql:
                 self._rows = [("https://a.atlassian.net::ENG",)]
-            elif 'SELECT "watermark_utc", "updated_at"' in sql:
+            elif 'SELECT "WATERMARK_UTC", "UPDATED_AT"' in sql:
                 self._one = (
                     datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc),
                     datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc),
@@ -373,8 +373,8 @@ def test_snowflake_ident_chunking_temp_drop_and_serialization():
         SnowflakeDestination("acct", "usr", "DB\n", conn=conn)
 
     dest = SnowflakeDestination("acct", "usr", "DB", schema="JP", conn=conn, deferred_merge=True)
-    # information_schema scoped by table_catalog
-    assert any("table_catalog = %s" in s for s, _ in conn.executed)
+    # INFORMATION_SCHEMA scoped by database catalog
+    assert any('INFORMATION_SCHEMA.COLUMNS' in s for s, _ in conn.executed)
     assert dest.list_source_keys() == ["https://a.atlassian.net::ENG"]
     assert dest.get_state_metadata("https://a.atlassian.net::ENG")["tier"] == "scale"
 
@@ -383,15 +383,15 @@ def test_snowflake_ident_chunking_temp_drop_and_serialization():
     dest.write_batch(SyncBatch(issues=many_issues))
     dest.finalize()
     assert conn.batches == [1000, 250]
-    assert any('DROP TABLE IF EXISTS "stg_issues_' in s for s, _ in conn.executed)
+    assert any('DROP TABLE IF EXISTS "DB"."JP"."STG_ISSUES_' in s for s, _ in conn.executed)
 
     # Temp table dropped even when MERGE raises
     conn.fail_merge = True
-    drops_before = sum(1 for s, _ in conn.executed if 'DROP TABLE IF EXISTS "stg_issues_' in s)
+    drops_before = sum(1 for s, _ in conn.executed if 'DROP TABLE IF EXISTS "DB"."JP"."STG_ISSUES_' in s)
     with pytest.raises(RuntimeError, match="merge failed"):
         dest.write_batch(SyncBatch(issues=[{"issue_id": "1"}]))
         dest.finalize()
-    drops_after = sum(1 for s, _ in conn.executed if 'DROP TABLE IF EXISTS "stg_issues_' in s)
+    drops_after = sum(1 for s, _ in conn.executed if 'DROP TABLE IF EXISTS "DB"."JP"."STG_ISSUES_' in s)
     assert drops_after == drops_before + 1
 
     # Serialization edge cases
