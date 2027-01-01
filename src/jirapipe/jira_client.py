@@ -266,7 +266,13 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
 
 
 def _is_valid_port(s: str) -> bool:
-    return 1 <= len(s) <= 5 and s.isascii() and s.isdigit() and 1 <= int(s) <= 65535
+    return (
+        1 <= len(s) <= 5
+        and s.isascii()
+        and s.isdigit()
+        and not s.startswith("0")
+        and 1 <= int(s) <= 65535
+    )
 
 
 def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
@@ -294,10 +300,13 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             continue
 
         wildcard_only = False
+        had_prefix = False
         if entry.startswith("*."):
             wildcard_only = True
+            had_prefix = True
             entry = entry[2:]
         elif entry.startswith("."):
+            had_prefix = True
             entry = entry[1:]
         if not entry:
             continue
@@ -305,6 +314,8 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
         port: int | None = None
         host_part = entry
         if entry.startswith("["):
+            if had_prefix:
+                continue
             end_b = entry.find("]")
             if end_b == -1:
                 continue
@@ -322,6 +333,8 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             continue
 
         if entry.count(":") >= 2:
+            if had_prefix:
+                continue
             try:
                 ip = ipaddress.ip_address(entry)
             except ValueError:
@@ -336,7 +349,11 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             port = int(p_cand)
             host_part = h_cand
 
-        host_part = host_part.strip().rstrip(".").lower()
+        host_part = host_part.strip().lower()
+        if ".." in host_part:
+            continue
+        if host_part.endswith("."):
+            host_part = host_part[:-1]
         if (
             not host_part
             or "*" in host_part
@@ -347,8 +364,17 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             continue
         try:
             ip = ipaddress.ip_address(host_part)
+            if had_prefix:
+                continue
             rules.append(_NoProxyRule(host=str(ip), port=port, is_ip=True))
         except ValueError:
+            if not host_part.isascii():
+                try:
+                    host_part = host_part.encode("idna").decode("ascii").lower()
+                except UnicodeError:
+                    continue
+                if not host_part or ".." in host_part or host_part.startswith(".") or host_part.endswith("."):
+                    continue
             rules.append(
                 _NoProxyRule(
                     host=host_part,
@@ -1292,7 +1318,8 @@ class JiraClient:
                 return None
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             page_sig = tuple(
-                str(sd.get("id") if sd.get("id") is not None else sd.get("projectKey") or "") for sd in values
+                _clean_json_str(str(sd.get("id") if sd.get("id") is not None else sd.get("projectKey") or ""))
+                for sd in values
             )
             if page_sig and page_sig in seen_sd_sigs:
                 print(
@@ -1303,7 +1330,7 @@ class JiraClient:
             if page_sig:
                 seen_sd_sigs.add(page_sig)
             for sd in values:
-                pkey = str(sd.get("projectKey") or "").strip().upper()
+                pkey = _clean_json_str(str(sd.get("projectKey") or "")).strip().upper()
                 if pkey:
                     keys.add(pkey)
             is_last = _is_true_flag(data.get("isLastPage")) if "isLastPage" in data else True

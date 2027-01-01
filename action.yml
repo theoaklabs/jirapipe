@@ -359,48 +359,43 @@ runs:
           esac
         fi
 
-        if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "${SSL_CERT_FILE}" ]; then
-          case "${SSL_CERT_FILE}" in
-            /etc/ssl/*|/usr/share/ca-certificates/*) ;;
+        mount_ca_bundle() {
+          local var_name="$1"
+          local dest_name="$2"
+          local ca_val="${!var_name:-}"
+          if [ -z "${ca_val}" ]; then
+            return 0
+          fi
+          if [ ! -f "${ca_val}" ] && [ -f "${WORKSPACE}/${ca_val}" ]; then
+            ca_val="${WORKSPACE}/${ca_val}"
+          fi
+          if [ "${ca_val}" = "/etc/ssl/certs/ca-certificates.crt" ]; then
+            export "${var_name}=${ca_val}"
+            return 0
+          fi
+          if [ ! -f "${ca_val}" ]; then
+            gh_error "${var_name} file not found on host"
+            exit 1
+          fi
+          local ca_abs
+          ca_abs="$(realpath "${ca_val}")"
+          if [[ "${ca_abs}" == *:* ]]; then
+            gh_error "${var_name} path must not contain ':'"
+            exit 1
+          fi
+          case "${ca_abs}" in
+            "${WORKSPACE}/"*)
+              export "${var_name}=/data/${ca_abs#"${WORKSPACE}/"}"
+              ;;
             *)
-              CA_ABS="$(realpath "${SSL_CERT_FILE}")"
-              if [[ "${CA_ABS}" == *:* ]]; then
-                gh_error "SSL_CERT_FILE path must not contain ':'"
-                exit 1
-              fi
-              case "${CA_ABS}" in
-                "${WORKSPACE}/"*)
-                  export SSL_CERT_FILE="/data/${CA_ABS#"${WORKSPACE}/"}"
-                  ;;
-                *)
-                  DOCKER_EXTRA_MOUNTS+=(-v "${CA_ABS}:/run/secrets/ssl-cert-file.pem:ro")
-                  export SSL_CERT_FILE="/run/secrets/ssl-cert-file.pem"
-                  ;;
-              esac
+              DOCKER_EXTRA_MOUNTS+=(-v "${ca_abs}:/run/secrets/${dest_name}:ro")
+              export "${var_name}=/run/secrets/${dest_name}"
               ;;
           esac
-        fi
-        if [ -n "${REQUESTS_CA_BUNDLE:-}" ] && [ -f "${REQUESTS_CA_BUNDLE}" ]; then
-          case "${REQUESTS_CA_BUNDLE}" in
-            /etc/ssl/*|/usr/share/ca-certificates/*) ;;
-            *)
-              RCA_ABS="$(realpath "${REQUESTS_CA_BUNDLE}")"
-              if [[ "${RCA_ABS}" == *:* ]]; then
-                gh_error "REQUESTS_CA_BUNDLE path must not contain ':'"
-                exit 1
-              fi
-              case "${RCA_ABS}" in
-                "${WORKSPACE}/"*)
-                  export REQUESTS_CA_BUNDLE="/data/${RCA_ABS#"${WORKSPACE}/"}"
-                  ;;
-                *)
-                  DOCKER_EXTRA_MOUNTS+=(-v "${RCA_ABS}:/run/secrets/requests-ca-bundle.pem:ro")
-                  export REQUESTS_CA_BUNDLE="/run/secrets/requests-ca-bundle.pem"
-                  ;;
-              esac
-              ;;
-          esac
-        fi
+        }
+        mount_ca_bundle SSL_CERT_FILE ssl-cert-file.pem
+        mount_ca_bundle REQUESTS_CA_BUNDLE requests-ca-bundle.pem
+        mount_ca_bundle AWS_CA_BUNDLE aws-ca-bundle.pem
 
         ARGS=("${JP_CMD}")
         if [ "${JP_CMD}" = "license-info" ] || [ "${JP_CMD}" = "check-license" ]; then
@@ -452,7 +447,7 @@ runs:
           fi
         fi
 
-        ENV_KEYS=(JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID FORGE_EMAIL FORGE_API_TOKEN JIRAPIPE_LICENSE_KEY HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy SSL_CERT_FILE REQUESTS_CA_BUNDLE)
+        ENV_KEYS=(JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID FORGE_EMAIL FORGE_API_TOKEN JIRAPIPE_LICENSE_KEY HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy SSL_CERT_FILE REQUESTS_CA_BUNDLE AWS_CA_BUNDLE)
         WORKSPACE_MOUNT="${WORKSPACE}:/data:ro"
         if [ "${JP_CMD}" = "sync" ]; then
           ENV_KEYS+=(JIRAPIPE_PII_SALT)

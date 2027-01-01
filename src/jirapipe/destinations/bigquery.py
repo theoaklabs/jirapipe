@@ -138,7 +138,7 @@ def _safe_decimal_to_int(val: Decimal, min_v: int, max_v: int) -> int | None:
 BQ_PROJECT_RE = re.compile(r"\A[A-Za-z0-9._:-]{1,128}\Z")
 BQ_DATASET_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
 BQ_LOCATION_RE = re.compile(r"\A[A-Za-z0-9_-]{2,64}\Z")
-_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
 
 SQL_TO_BQ_TYPE: dict[str, str] = {
     "TEXT": "STRING",
@@ -300,7 +300,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         if ftype == "STRING":
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
-            elif isinstance(val, (dict, list)):
+            elif isinstance(val, (dict, list, tuple)):
                 out[sf.name] = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
             elif isinstance(val, (bytes, bytearray)):
                 out[sf.name] = _encode_bytes_for_text(bytes(val))
@@ -389,6 +389,12 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         else:
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
+            elif isinstance(val, date):
+                out[sf.name] = val.isoformat()
+            elif isinstance(val, Decimal):
+                out[sf.name] = format(val, "f") if val.is_finite() else None
+            elif isinstance(val, float):
+                out[sf.name] = val if math.isfinite(val) else None
             elif isinstance(val, str):
                 out[sf.name] = _clean_json_str(val)
             else:
@@ -528,7 +534,7 @@ class BigQueryDestination:
             LIMIT 1
         """
         job_config = bigquery.QueryJobConfig(
-            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", source_key)]
+            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", _clean_json_str(str(source_key)))]
         )
         rows = list(self._query(sql, job_config=job_config).result())
         if not rows:
@@ -554,7 +560,7 @@ class BigQueryDestination:
             LIMIT 1
         """
         job_config = bigquery.QueryJobConfig(
-            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", source_key)]
+            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", _clean_json_str(str(source_key)))]
         )
         rows = list(self._query(sql, job_config=job_config).result())
         if not rows:

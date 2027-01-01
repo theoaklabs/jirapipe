@@ -148,7 +148,7 @@ def run_audit(
                 if not isinstance(wl, dict):
                     continue
                 raw_wl_id = wl.get("id")
-                clean_wl_id = str(raw_wl_id).replace("\x00", "").strip() if raw_wl_id is not None else ""
+                clean_wl_id = _clean_json_str(str(raw_wl_id)).strip() if raw_wl_id is not None else ""
                 if clean_wl_id:
                     canon_wl_id = _format_history_id_part(clean_wl_id)
                     if canon_wl_id in seen_wl_ids:

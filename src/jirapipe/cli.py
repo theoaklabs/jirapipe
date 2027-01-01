@@ -27,8 +27,8 @@ _PEM_BLOCK_RE = re.compile(
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
-        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey)(?:[ \t]+|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\(?!["'\\])|[A-Za-z0-9._~+/=%:;-]){4,})
-      | (Bearer(?:[ \t]+|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\(?!["'\\])|[A-Za-z0-9._~+/=%:;-]){4,})
+        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey|Digest)(?:[ \t]+(?:\r?\n[ \t]*)?|[ \t]*\r?\n[ \t]*|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["'](?=[A-Za-z0-9._~+/=%:;!-])|\\(?!["'\\])|[A-Za-z0-9._~+/=%:;!-]){2,})
+      | (Bearer(?:[ \t]+|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["'](?=[A-Za-z0-9._~+/=%:;!-])|\\(?!["'\\])|[A-Za-z0-9._~+/=%:;!-]){2,})
       | (Basic(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
     )"""
 )
@@ -43,20 +43,104 @@ _NUMERIC_PASSWORD_RE = re.compile(
 )
 _ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]-]+[ \t]+){1,6}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=-]+[ \t]+){1,12}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
 )
-_YAML_FLOW_PASSWORD_RE = re.compile(
-    r"""(?i)([\{,][ \t]*["']?(?:password|bearer)["']?[ \t]*:[ \t]*)(?:"((?:[^"\\]|\\.)*)"|'((?:''|[^'])*)'|([^,\}\r\n]+))"""
+_YAML_FLOW_KEY_RE = re.compile(
+    r"""(?i)([\{,][ \t]*["']?(?:password|bearer)["']?[ \t]*:[ \t]*)"""
 )
+_YAML_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
 
 
-def _redact_yaml_flow_match(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    if m.group(2) is not None:
-        return f'{prefix}"***"'
-    if m.group(3) is not None:
-        return f"{prefix}'***'"
-    return f"{prefix}***"
+def _redact_yaml_flow_passwords(text: str) -> str:
+    """Strictly O(n) redactor for YAML/JSON flow mappings including nested {}/[] values."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _YAML_FLOW_KEY_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.end()])
+        i = m.end()
+        if i >= n:
+            pos = i
+            break
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append('"***"')
+            pos = min(i, n)
+        elif ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            out.append("'***'")
+            pos = min(i, n)
+        elif ch in "{[":
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                c = text[i]
+                if c in ("\r", "\n"):
+                    break
+                if c == '"':
+                    i += 1
+                    while i < n and text[i] not in ("\r", "\n"):
+                        if text[i] == "\\":
+                            i += 2
+                        elif text[i] == '"':
+                            i += 1
+                            break
+                        else:
+                            i += 1
+                    continue
+                if c == "'":
+                    i += 1
+                    while i < n and text[i] not in ("\r", "\n"):
+                        if text[i] == "\\":
+                            i += 2
+                        elif text[i] == "'":
+                            if i + 1 < n and text[i + 1] == "'":
+                                i += 2
+                            else:
+                                i += 1
+                                break
+                        else:
+                            i += 1
+                    continue
+                if c in "{[":
+                    depth += 1
+                elif c in "}]":
+                    depth -= 1
+                i += 1
+            out.append("***")
+            pos = min(i, n)
+        else:
+            start = i
+            while i < n and text[i] not in ",}]\r\n":
+                i += 1
+            if i > start:
+                out.append("***")
+            pos = i
+    return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
 _YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
@@ -68,9 +152,15 @@ def _strip_yaml_tag_anchor(s: str) -> str:
 
 def _redact_auth_match(m: re.Match[str]) -> str:
     if m.group(1) is not None:
+        tok = m.group(2) or ""
+        if len(tok) < 4:
+            return m.group(0)
         prefix = m.group(1)
         return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
     if m.group(3) is not None:
+        tok = m.group(4) or ""
+        if len(tok) < 4:
+            return m.group(0)
         prefix = m.group(3)
         return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
     prefix = m.group(5) or ""
@@ -198,6 +288,7 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
     is_strong: list[bool] = [False] * m
     is_path_at_prefix: list[bool] = [False] * m
     clean_segs: list[str] = [""] * m
+    has_pre_qf_anchored_host = False
     for i in range(m):
         at_pos = ats[i]
         if i < m - 1 and at_delims[i] >= ats[i + 1]:
@@ -224,8 +315,14 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
         has_port_after = (":" in clean_seg and not clean_seg.startswith("[")) or (
             clean_seg.startswith("[") and "]:" in clean_seg
         )
-        if host_cand[i] and not is_path_at_prefix[i] and (has_path_after or has_port_after or not has_qf_before[i]):
-            is_strong[i] = True
+        if host_cand[i] and not is_path_at_prefix[i]:
+            if not has_qf_before[i] and (has_path_after or has_port_after):
+                is_strong[i] = True
+                has_pre_qf_anchored_host = True
+            elif has_path_after or not has_qf_before[i]:
+                is_strong[i] = True
+            elif has_port_after and not has_pre_qf_anchored_host:
+                is_strong[i] = True
 
     has_later_strong: list[bool] = [False] * m
     seen_strong = False
@@ -264,6 +361,11 @@ def _redact_uri_passwords(text: str) -> str:
     out: list[str] = []
     pos = 0
     n = len(text)
+    seg_ws_end = -1
+    seg_last_at = -1
+    seg_next_colon = -2
+    seg_next_delim = -2
+    max_failed_q_scan = -1
     while pos < n:
         sep = text.find("://", pos)
         if sep == -1:
@@ -289,22 +391,33 @@ def _redact_uri_passwords(text: str) -> str:
             while bs_idx >= 0 and text[bs_idx] == "\\":
                 open_q_bs += 1
                 bs_idx -= 1
-        # Compute whitespace boundary once per URI
-        ws_end = auth_start
-        while ws_end < n and text[ws_end] not in " \t\r\n\v\f":
-            ws_end += 1
-        colon = text.find(":", auth_start, ws_end)
-        last_at = text.rfind("@", auth_start, ws_end)
+        # Amortized O(n): compute whitespace boundary, last '@', first ':', and first delim once per segment
+        if auth_start >= seg_ws_end:
+            seg_ws_end = auth_start
+            while seg_ws_end < n and text[seg_ws_end] not in " \t\r\n\v\f":
+                seg_ws_end += 1
+            seg_last_at = text.rfind("@", auth_start, seg_ws_end)
+            seg_next_colon = -2
+            seg_next_delim = -2
+        ws_end = seg_ws_end
+        last_at = seg_last_at
+        if seg_next_colon == -2 or (seg_next_colon != -1 and seg_next_colon < auth_start):
+            seg_next_colon = text.find(":", auth_start, ws_end)
+        colon = seg_next_colon
         valid_userinfo_prefix = (
             colon != -1
             and not any(bad in text[auth_start:colon] for bad in ("/", "?", "#", "'", '"', "@", "["))
         )
         first_delim = -1
         if valid_userinfo_prefix:
-            for j in range(colon + 1, ws_end):
-                if text[j] in "/?#":
-                    first_delim = j
-                    break
+            if seg_next_delim == -2 or (seg_next_delim != -1 and seg_next_delim <= colon):
+                found_d = -1
+                for j in range(colon + 1, ws_end):
+                    if text[j] in "/?#":
+                        found_d = j
+                        break
+                seg_next_delim = found_d
+            first_delim = seg_next_delim
         is_host_port_prefix = (
             valid_userinfo_prefix
             and first_delim != -1
@@ -334,7 +447,16 @@ def _redact_uri_passwords(text: str) -> str:
                 h_end = at_idx + 1
                 while h_end < ns and text[h_end] not in "/?#,;\"'":
                     h_end += 1
-                if _looks_like_real_host(text[at_idx + 1 : h_end].rstrip(")>],;\"'\\}")):
+                cand = text[at_idx + 1 : h_end].rstrip(")>],;\"'\\}")
+                is_dotless_cand = (
+                    bool(cand)
+                    and h_end < ns
+                    and text[h_end] == "/"
+                    and cand[0] != "-"
+                    and cand[-1] != "-"
+                    and all(c.isascii() and (c.isalnum() or c == "-") for c in cand)
+                )
+                if _looks_like_real_host(cand) or is_dotless_cand:
                     found_completed_host = True
                 at_scan_pos = at_idx + 1
             has_scheme = ns < next_sep and text[ns].isascii() and text[ns].isalpha()
@@ -349,6 +471,7 @@ def _redact_uri_passwords(text: str) -> str:
             end = ns if has_scheme else next_sep
             break
         i = auth_start
+        saw_at_before_i = False
         in_quoted_userinfo_space = False
         in_quoted_end_q = -1
         while i < end:
@@ -359,7 +482,59 @@ def _redact_uri_passwords(text: str) -> str:
                     break
                 i += 1
                 continue
+            if ch == "@":
+                saw_at_before_i = True
             if ch in " \t\r\n\v\f":
+                if (
+                    ch in " \t"
+                    and open_q
+                    and valid_userinfo_prefix
+                    and not saw_at_before_i
+                    and not (is_host_port_prefix and first_delim < i)
+                    and i >= max_failed_q_scan
+                ):
+                    la = i
+                    next_q = -1
+                    next_q_tok_start = -1
+                    saw_at_la = False
+                    saw_qcolon_la = False
+                    saw_sep_la = False
+                    while la < n and text[la] not in "\r\n":
+                        c_la = text[la]
+                        if c_la == "@":
+                            saw_at_la = True
+                        elif c_la == ":" and la + 2 < n and text[la + 1 : la + 3] == "//" and saw_at_la:
+                            saw_sep_la = True
+                            break
+                        elif c_la == open_q:
+                            q_bs = 0
+                            q_bj = la - 1
+                            while q_bj >= auth_start and text[q_bj] == "\\":
+                                q_bs += 1
+                                q_bj -= 1
+                            is_la_close = (
+                                _is_closing_escaped_quote(q_bs, open_q_bs)
+                                if open_q_bs > 0
+                                else (q_bs % 2 == 0)
+                            )
+                            if is_la_close:
+                                if la + 1 < n and text[la + 1] == ":" and not saw_at_la:
+                                    saw_qcolon_la = True
+                                    break
+                                if la + 1 < n and text[la + 1] == "," and not saw_at_la:
+                                    la += 1
+                                    continue
+                                next_q = la
+                                next_q_tok_start = la - (open_q_bs if open_q_bs > 0 else 0)
+                                break
+                        la += 1
+                    if next_q != -1 and saw_at_la and not saw_qcolon_la and not saw_sep_la:
+                        in_quoted_userinfo_space = True
+                        in_quoted_end_q = next_q_tok_start
+                        end = max(end, next_q)
+                        i += 1
+                        continue
+                    max_failed_q_scan = max(max_failed_q_scan, la)
                 end = i
                 break
             if open_q and ch == open_q:
@@ -393,8 +568,9 @@ def _redact_uri_passwords(text: str) -> str:
                             and i + 2 < end
                             and text[i + 1] == ","
                             and valid_userinfo_prefix
-                            and "@" not in text[auth_start:i]
+                            and not saw_at_before_i
                             and not (is_host_port_prefix and first_delim < i)
+                            and i >= max_failed_q_scan
                         ):
                             la = i + 2
                             while la < end and text[la] in " \t":
@@ -423,6 +599,7 @@ def _redact_uri_passwords(text: str) -> str:
                                 in_quoted_end_q = next_q
                                 i += 1
                                 continue
+                            max_failed_q_scan = max(max_failed_q_scan, la)
                         end = q_tok_start
                         break
             i += 1
@@ -498,7 +675,7 @@ def _redact_escaped_json_password(text: str) -> str:
 
 def _redact_yaml_passwords(text: str) -> str:
     """Linear-time redactor for YAML password: values (inline, list, flow, multiline quoted, next-line, block scalars)."""
-    text = _YAML_FLOW_PASSWORD_RE.sub(_redact_yaml_flow_match, text)
+    text = _redact_yaml_flow_passwords(text)
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     i = 0
@@ -516,10 +693,11 @@ def _redact_yaml_passwords(text: str) -> str:
         eol = rest[len(stripped_eol) :]
         val = stripped_eol
         stripped_val = val.lstrip(" \t")
+        cm = _YAML_INLINE_COMMENT_RE.search(val)
         if stripped_val.startswith("#"):
             val_no_comment = ""
-        elif stripped_val and stripped_val[0] not in ('"', "'") and " #" in val:
-            val_no_comment = val[: val.index(" #")]
+        elif stripped_val and stripped_val[0] not in ('"', "'") and cm is not None:
+            val_no_comment = val[: cm.start()]
         else:
             val_no_comment = val
         # Empty inline value (including comment-only or standalone tag/anchor): redact next-line scalar(s)
@@ -649,8 +827,9 @@ def _redact_yaml_passwords(text: str) -> str:
                 i += 1
             continue
         # Preserve trailing YAML comment if unquoted
-        if " #" in val:
-            comment = val[val.index(" #") :]
+        cm_tail = _YAML_INLINE_COMMENT_RE.search(val)
+        if cm_tail is not None:
+            comment = val[cm_tail.start() :]
             out.append(f"{prefix}***{comment}{eol}")
         else:
             out.append(f"{prefix}***{eol}")

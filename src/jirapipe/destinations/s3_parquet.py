@@ -24,7 +24,7 @@ from jirapipe.destinations.parquet import (
     merge_arrow_tables,
     rows_to_aligned_arrow_table,
 )
-from jirapipe.transform import SyncBatch, parse_jira_timestamp
+from jirapipe.transform import SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
 
 
 _S3_BUCKET_RE = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
@@ -127,8 +127,13 @@ class S3ParquetDestination:
                     # Reject malformed schemes like "https:example.com" while allowing bare "host:port"
                     authority = ep.split("/", 1)[0]
                     if ":" in authority and not authority.startswith("["):
-                        _, after_colon = authority.split(":", 1)
-                        if not after_colon or not after_colon.isascii() or not after_colon.isdigit():
+                        before_colon, after_colon = authority.split(":", 1)
+                        if (
+                            before_colon.lower() in {"http", "https", "s3", "ftp", "file"}
+                            or not after_colon
+                            or not after_colon.isascii()
+                            or not after_colon.isdigit()
+                        ):
                             raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
                 parsed_ep = urlparse(ep if "://" in ep else f"https://{ep}")
                 if (
@@ -160,7 +165,7 @@ class S3ParquetDestination:
                         low_p = pcand.lower()
                         if "%2f" in low_p or "%5c" in low_p or "\\" in pcand:
                             raise ValueError(f"Invalid path separator in S3 endpoint_url '{endpoint_url}'.")
-                        if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in pcand):
+                        if _has_unsafe_uri_char(pcand, allow_space=True):
                             raise ValueError(f"Invalid path in S3 endpoint_url '{endpoint_url}'.")
                         if any(seg in (".", "..") for seg in pcand.split("/")):
                             raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
@@ -174,7 +179,7 @@ class S3ParquetDestination:
                     low_p = pcand.lower()
                     if "%2f" in low_p or "%5c" in low_p or "\\" in pcand:
                         raise ValueError(f"Invalid path separator in S3 endpoint_url '{endpoint_url}'.")
-                    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in pcand):
+                    if _has_unsafe_uri_char(pcand, allow_space=True):
                         raise ValueError(f"Invalid path in S3 endpoint_url '{endpoint_url}'.")
                     if any(seg in (".", "..") for seg in pcand.split("/")):
                         raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
@@ -276,12 +281,12 @@ class S3ParquetDestination:
 
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
         state = self._load_state()
-        entry = state.get(source_key)
+        entry = state.get(_clean_json_str(str(source_key)))
         return dict(entry) if isinstance(entry, dict) else None
 
     def get_watermark(self, source_key: str) -> datetime | None:
         state = self._load_state()
-        raw = (state.get(source_key) or {}).get("watermark_utc")
+        raw = (state.get(_clean_json_str(str(source_key))) or {}).get("watermark_utc")
         return parse_jira_timestamp(raw)
 
     def save_watermark(
@@ -302,11 +307,11 @@ class S3ParquetDestination:
             for k, v in metadata.items():
                 if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
                     entry[k] = v
-        state[source_key] = entry
+        state[_clean_json_str(str(source_key))] = entry
         obj_path = self._object_path("_jirapipe_state.json")
         if not isinstance(self.fs, pafs.S3FileSystem):
             self.fs.create_dir(obj_path.rsplit("/", 1)[0], recursive=True)
-        payload = json.dumps(state, indent=2, sort_keys=True).encode("utf-8")
+        payload = _safe_json_dumps(state, indent=2, sort_keys=True).encode("utf-8")
         with self.fs.open_output_stream(obj_path) as fh:
             fh.write(payload)
 

@@ -47,6 +47,8 @@ def validate_project_keys(projects: list[str] | None) -> list[str]:
     """Normalize, validate, deduplicate, and sort Jira project keys."""
     seen: set[str] = set()
     for raw in projects or []:
+        if not isinstance(raw, str):
+            raise ValueError(f"Invalid Jira project key {raw!r}. Expected string.")
         key = raw.strip().upper()
         if not key:
             continue
@@ -68,6 +70,8 @@ def _extract_site_host(source_key: str) -> str:
 
 def _validate_jql_filter(jql_filter: str) -> str:
     """Validate balanced parentheses and reject unquoted ORDER BY outside Jira JQL string literals."""
+    if "\x00" in jql_filter or any(0xD800 <= ord(ch) <= 0xDFFF for ch in jql_filter):
+        raise ValueError("Custom --jql filter must not contain NUL bytes or unpaired surrogates.")
     cleaned = jql_filter.strip()
     depth = 0
     in_quote: str | None = None

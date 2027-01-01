@@ -22,7 +22,7 @@ from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _
 
 _SF_INT_MAX = 10**38 - 1
 _SF_INT_MIN = -_SF_INT_MAX
-_SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z")
+_SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z", re.ASCII)
 _STRICT_INT_STR_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
 _SF_TYPE_ALIASES: dict[str, str] = {
     "TEXT": "VARCHAR",
@@ -121,7 +121,7 @@ def _sf_decimal_to_int(val: Decimal) -> int | None:
     return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
 
 SF_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_$]{0,254}\Z")
-_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
 
 SQL_TO_SF_TYPE: dict[str, str] = {
     "TEXT": "VARCHAR",
@@ -279,7 +279,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return None
     norm_type = (dtype or "VARCHAR").strip().upper()
     if norm_type in {"DOUBLE", "FLOAT"}:
-        if isinstance(val, bool):
+        if isinstance(val, (bool, bytes, bytearray)):
             return None
         try:
             fval = float(val)
@@ -341,7 +341,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return parsed_ts.isoformat() if parsed_ts is not None else None
     if isinstance(val, datetime):
         return _normalize_utc(val).isoformat()
-    if isinstance(val, (dict, list)):
+    if isinstance(val, (dict, list, tuple)):
         return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
     if isinstance(val, (bytes, bytearray)):
         return _encode_bytes_for_text(bytes(val))
@@ -508,6 +508,7 @@ class SnowflakeDestination:
 
     def evolve_customfield_columns(self, customfield_types: dict[str, str]) -> None:
         cur = self.conn.cursor()
+        pending_cols: dict[str, str] = {}
         try:
             for col_name, sql_type in sorted(customfield_types.items()):
                 if not CUSTOMFIELD_COL_RE.match(col_name):
@@ -517,7 +518,7 @@ class SnowflakeDestination:
                     cur.execute(
                         f'ALTER TABLE {self._fq("ISSUES")} ADD COLUMN IF NOT EXISTS "{col_name.upper()}" {sf_type}'
                     )
-                    self._issue_columns[col_name] = sf_type
+                    pending_cols[col_name] = sf_type
                 else:
                     ex_type = self._issue_columns[col_name]
                     if ex_type != sf_type and ex_type != "VARCHAR":
@@ -527,6 +528,7 @@ class SnowflakeDestination:
                             file=sys.stderr,
                         )
             self._safe_commit()
+            self._issue_columns.update(pending_cols)
         except Exception:
             self._safe_rollback()
             raise
@@ -559,7 +561,7 @@ class SnowflakeDestination:
                 WHERE "SOURCE_KEY" = %s
                 LIMIT 1
                 """,
-                (source_key,),
+                (_clean_json_str(str(source_key)),),
             )
             row = cur.fetchone()
             if not row:
@@ -583,7 +585,7 @@ class SnowflakeDestination:
         try:
             cur.execute(
                 f'SELECT "WATERMARK_UTC" FROM {self._fq("_JIRAPIPE_STATE")} WHERE "SOURCE_KEY" = %s LIMIT 1',
-                (source_key,),
+                (_clean_json_str(str(source_key)),),
             )
             row = cur.fetchone()
             if not row or not row[0]:

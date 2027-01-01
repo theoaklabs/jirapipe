@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -40,7 +41,12 @@ def _safe_partition_key(raw: Any) -> str:
     if raw is None:
         return "UNKNOWN"
     cleaned = _SAFE_PART_RE.sub("", str(raw).strip())
-    return cleaned or "UNKNOWN"
+    if not cleaned:
+        return "UNKNOWN"
+    if len(cleaned) > 64:
+        digest = hashlib.sha256(cleaned.encode("utf-8", "replace")).hexdigest()[:8]
+        return f"{cleaned[:55]}_{digest}"
+    return cleaned
 
 
 def _normalize_utc(dt: datetime) -> datetime:
@@ -163,7 +169,7 @@ def _py_val_family(val: Any) -> str | None:
         return "date"
     if isinstance(val, (bytes, bytearray)):
         return "binary"
-    if isinstance(val, (list, dict)):
+    if isinstance(val, (list, dict, tuple)):
         return "complex"
     return "string"
 
@@ -214,6 +220,8 @@ def rows_to_aligned_arrow_table(
                 fams.add(ex_fam)
             if pa.types.is_floating(ex_type):
                 has_float = True
+            elif pa.types.is_int64(ex_type) or pa.types.is_uint64(ex_type):
+                has_unsafe_int = True
             elif pa.types.is_decimal(ex_type):
                 max_dec_int = max(max_dec_int, ex_type.precision - ex_type.scale)
                 max_dec_scale = max(max_dec_scale, ex_type.scale)
@@ -297,17 +305,26 @@ def rows_to_aligned_arrow_table(
                     adjusted_fields.append(fld)
         adjusted_existing = pa.schema(adjusted_fields)
         unified = pa.unify_schemas([adjusted_existing, new_table.schema], promote_options="permissive")
+        unified_fields = list(unified)
         cols_data: dict[str, pa.Array] = {}
-        for name in unified.names:
+        for idx, name in enumerate(unified.names):
             target_type = unified.field(name).type
             if name in new_table.column_names:
                 arr = new_table[name]
                 if arr.type != target_type:
-                    arr = arr.cast(target_type, safe=True)
+                    try:
+                        arr = arr.cast(target_type, safe=True)
+                    except pa.ArrowInvalid:
+                        if pa.types.is_timestamp(target_type) and pa.types.is_timestamp(arr.type):
+                            target_type = pa.timestamp("us", tz="UTC")
+                            arr = arr.cast(target_type, safe=True)
+                            unified_fields[idx] = pa.field(name, target_type, nullable=unified_fields[idx].nullable)
+                        else:
+                            raise
                 cols_data[name] = arr
             else:
                 cols_data[name] = pa.nulls(new_table.num_rows, type=target_type)
-        new_table = pa.table(cols_data, schema=unified)
+        new_table = pa.table(cols_data, schema=pa.schema(unified_fields))
     return new_table
 
 
@@ -423,12 +440,12 @@ class ParquetDestination:
 
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
         state = self._load_state()
-        entry = state.get(source_key)
+        entry = state.get(_clean_json_str(str(source_key)))
         return dict(entry) if isinstance(entry, dict) else None
 
     def get_watermark(self, source_key: str) -> datetime | None:
         state = self._load_state()
-        raw = (state.get(source_key) or {}).get("watermark_utc")
+        raw = (state.get(_clean_json_str(str(source_key))) or {}).get("watermark_utc")
         return parse_jira_timestamp(raw)
 
     def save_watermark(
@@ -449,8 +466,8 @@ class ParquetDestination:
             for k, v in metadata.items():
                 if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
                     entry[k] = v
-        state[source_key] = entry
-        self._atomic_write_text(self.state_path, json.dumps(state, indent=2, sort_keys=True))
+        state[_clean_json_str(str(source_key))] = entry
+        self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))
 
     @staticmethod
     def _atomic_write_text(target: Path, content: str) -> None:
@@ -459,6 +476,8 @@ class ParquetDestination:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.chmod(tmp_name, 0o644)
             os.replace(tmp_name, target)
         except Exception:
@@ -473,6 +492,11 @@ class ParquetDestination:
         os.close(fd)
         try:
             pq.write_table(table, tmp_name, compression="snappy")
+            sync_fd = os.open(tmp_name, os.O_RDONLY)
+            try:
+                os.fsync(sync_fd)
+            finally:
+                os.close(sync_fd)
             os.chmod(tmp_name, 0o644)
             os.replace(tmp_name, path)
         except Exception:

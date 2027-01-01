@@ -38,26 +38,65 @@ def _reject_json_constant(const: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {const}")
 
 
+class _JsonRawNum(Decimal):
+    pass
+
+
+def _parse_json_raw_num(s: str) -> Decimal:
+    return _JsonRawNum(s)
+
+
+def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
+    if _depth > _max_depth or val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, _JsonRawNum):
+        return str(val) if val.is_finite() else "null"
+    if isinstance(val, Decimal):
+        return json.dumps(str(val)) if val.is_finite() else "null"
+    if isinstance(val, float):
+        return json.dumps(val, allow_nan=False) if math.isfinite(val) else "null"
+    if isinstance(val, str):
+        return json.dumps(_clean_json_str(val), ensure_ascii=False)
+    if isinstance(val, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in val.items():
+            cleaned[_clean_json_str(str(k))] = v
+        parts = [
+            f"{json.dumps(k, ensure_ascii=False)}:{_pg_json_dumps(cleaned[k], _depth=_depth + 1, _max_depth=_max_depth)}"
+            for k in sorted(cleaned.keys())
+        ]
+        return "{" + ",".join(parts) + "}"
+    if isinstance(val, (list, tuple)):
+        return "[" + ",".join(
+            _pg_json_dumps(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val
+        ) + "]"
+    return json.dumps(_clean_json_str(str(val)), ensure_ascii=False)
+
+
 def _prepare_pg_json_value(val: Any) -> str:
     if isinstance(val, (bytes, bytearray)):
         raw_b = bytes(val)
         try:
             decoded = raw_b.decode("utf-8")
             if "\x00" not in decoded:
-                parsed = json.loads(decoded, parse_constant=_reject_json_constant)
-                return _safe_json_dumps(parsed, separators=(",", ":"), sort_keys=True)
+                parsed = json.loads(decoded, parse_constant=_reject_json_constant, parse_float=_parse_json_raw_num)
+                return _pg_json_dumps(parsed)
         except (UnicodeDecodeError, ValueError):
             pass
-        return _safe_json_dumps(_encode_bytes_for_text(raw_b))
+        return _pg_json_dumps(_encode_bytes_for_text(raw_b))
     if isinstance(val, str):
         try:
-            parsed = json.loads(val, parse_constant=_reject_json_constant)
-            return _safe_json_dumps(parsed, separators=(",", ":"), sort_keys=True)
+            parsed = json.loads(val, parse_constant=_reject_json_constant, parse_float=_parse_json_raw_num)
+            return _pg_json_dumps(parsed)
         except ValueError:
-            return _safe_json_dumps(val)
+            return _pg_json_dumps(val)
     if isinstance(val, Decimal):
         return str(val) if val.is_finite() else "null"
-    return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+    return _pg_json_dumps(val)
 
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
 _TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING", "CHARACTER"})
@@ -354,7 +393,7 @@ class PostgresDestination:
                         WHERE source_key = %s
                         """
                     ).format(sql.Identifier(self.schema)),
-                    (source_key,),
+                    (_clean_json_str(str(source_key)),),
                 )
                 row = cur.fetchone()
                 if not row:
@@ -401,7 +440,13 @@ class PostgresDestination:
         now = datetime.now(timezone.utc)
         meta = metadata or {}
         clean_source_key = _clean_json_str(str(source_key))
-        tier = _clean_json_str(str(meta["tier"])) if meta.get("tier") is not None else None
+        raw_tier = meta.get("tier")
+        if raw_tier is None:
+            tier = None
+        elif isinstance(raw_tier, (bytes, bytearray)):
+            tier = _clean_json_str(_encode_bytes_for_text(bytes(raw_tier)))
+        else:
+            tier = _clean_json_str(str(raw_tier))
         is_partial = bool(meta.get("is_partial", False))
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
@@ -416,7 +461,13 @@ class PostgresDestination:
             raise ValueError(f"since_days {since_days_val} is out of BIGINT range.")
         else:
             since_days = since_days_val
-        site_host = _clean_json_str(str(meta["site_host"])) if meta.get("site_host") is not None else None
+        raw_site_host = meta.get("site_host")
+        if raw_site_host is None:
+            site_host = None
+        elif isinstance(raw_site_host, (bytes, bytearray)):
+            site_host = _clean_json_str(_encode_bytes_for_text(bytes(raw_site_host)))
+        else:
+            site_host = _clean_json_str(str(raw_site_host))
         try:
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -477,6 +528,40 @@ class PostgresDestination:
             if do_rollback:
                 self._safe_rollback()
 
+    def get_existing_column_constraints(
+        self,
+        table_name: str,
+        *,
+        rollback_after: bool | None = None,
+    ) -> dict[str, tuple[str, int | None, int | None, int | None]]:
+        do_rollback = (
+            (not getattr(self, "_in_write_tx", False))
+            if rollback_after is None
+            else rollback_after
+        )
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale
+                    FROM information_schema.columns
+                    WHERE table_schema = %s AND table_name = %s
+                    """,
+                    (self.schema, table_name),
+                )
+                out: dict[str, tuple[str, int | None, int | None, int | None]] = {}
+                for row in cur.fetchall():
+                    name = str(row[0])
+                    dtype = str(row[1]).upper()
+                    char_max = row[2] if len(row) > 2 else None
+                    num_prec = row[3] if len(row) > 3 else None
+                    num_scale = row[4] if len(row) > 4 else None
+                    out[name] = (dtype, char_max, num_prec, num_scale)
+                return out
+        finally:
+            if do_rollback:
+                self._safe_rollback()
+
     def evolve_customfield_columns(
         self,
         customfield_types: dict[str, str],
@@ -488,7 +573,14 @@ class PostgresDestination:
         prev_tx = getattr(self, "_in_write_tx", False)
         self._in_write_tx = True
         try:
-            existing = self.get_existing_columns("issues")
+            if "get_existing_columns" in self.__dict__:
+                existing = self.get_existing_columns("issues")
+                constraints: dict[str, tuple[str, int | None, int | None, int | None]] = {
+                    k: (v, None, None, None) for k, v in existing.items()
+                }
+            else:
+                constraints = self.get_existing_column_constraints("issues")
+                existing = {k: v[0] for k, v in constraints.items()}
             added: list[str] = []
             with self._conn.cursor() as cur:
                 for col_name, sql_type in sorted(customfield_types.items()):
@@ -506,9 +598,27 @@ class PostgresDestination:
                         )
                         added.append(col_name)
                     else:
-                        ex_type = existing[col_name]
+                        ex_type, char_max, num_prec, num_scale = constraints[col_name]
                         expected_family = _EXPECTED_PG_TYPE_FAMILIES.get(sql_type, _TEXT_PG_TYPES)
-                        if sql_type == "DOUBLE PRECISION" and ex_type in {"SMALLINT", "INTEGER", "REAL"}:
+                        if ex_type in {"CHARACTER", "CHARACTER VARYING"} and char_max is not None:
+                            cur.execute(
+                                sql.SQL("ALTER TABLE {}.issues ALTER COLUMN {} TYPE TEXT USING {}::TEXT").format(
+                                    sql.Identifier(self.schema),
+                                    sql.Identifier(col_name),
+                                    sql.Identifier(col_name),
+                                )
+                            )
+                            added.append(col_name)
+                        elif ex_type == "NUMERIC" and (num_prec is not None or num_scale is not None) and sql_type == "DOUBLE PRECISION":
+                            cur.execute(
+                                sql.SQL("ALTER TABLE {}.issues ALTER COLUMN {} TYPE NUMERIC USING {}::NUMERIC").format(
+                                    sql.Identifier(self.schema),
+                                    sql.Identifier(col_name),
+                                    sql.Identifier(col_name),
+                                )
+                            )
+                            added.append(col_name)
+                        elif sql_type == "DOUBLE PRECISION" and ex_type in {"SMALLINT", "INTEGER", "REAL"}:
                             cur.execute(
                                 sql.SQL(
                                     "ALTER TABLE {}.issues ALTER COLUMN {} TYPE DOUBLE PRECISION USING {}::DOUBLE PRECISION"
@@ -620,6 +730,29 @@ class PostgresDestination:
                         val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES:
                         val = _clean_json_str(val if isinstance(val, str) else str(val))
+                    elif pg_type and isinstance(val, (bytes, bytearray, list, dict, tuple)):
+                        val = None
+                    elif (
+                        pg_type == "SMALLINT"
+                        and isinstance(val, int)
+                        and not isinstance(val, bool)
+                        and not (-32768 <= val <= 32767)
+                    ):
+                        val = None
+                    elif (
+                        pg_type == "INTEGER"
+                        and isinstance(val, int)
+                        and not isinstance(val, bool)
+                        and not (-2147483648 <= val <= 2147483647)
+                    ):
+                        val = None
+                    elif (
+                        pg_type == "BIGINT"
+                        and isinstance(val, int)
+                        and not isinstance(val, bool)
+                        and not (_PG_BIGINT_MIN <= val <= _PG_BIGINT_MAX)
+                    ):
+                        val = None
                     elif isinstance(val, str):
                         val = _clean_json_str(val)
                 tup.append(val)
