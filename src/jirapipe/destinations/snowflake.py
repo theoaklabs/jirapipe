@@ -13,13 +13,17 @@ from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 
-from jirapipe.destinations.parquet import _encode_bytes_for_text, _extract_pk_ci
+from jirapipe.destinations.parquet import (
+    _encode_bytes_for_text,
+    _extract_pk_ci,
+    _strip_trailing_zeros_exact,
+)
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
 
 _SF_INT_MAX = 10**38 - 1
 _SF_INT_MIN = -_SF_INT_MAX
 _SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z")
-_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*(\d+)\Z")
+_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*([0-9]+)\Z", re.ASCII)
 _SF_TYPE_ALIASES: dict[str, str] = {
     "TEXT": "VARCHAR",
     "FLOAT": "DOUBLE",
@@ -78,10 +82,11 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
     if adj >= int_digits:
         return None
     if s == 0:
-        if adj < 0 or adj > 40:
+        if adj < 0 or adj >= p:
             return None
-        dn = d.normalize()
-        if dn != dn.to_integral_value():
+        dn = _strip_trailing_zeros_exact(d)
+        nexp = dn.as_tuple().exponent
+        if not isinstance(nexp, int) or nexp < 0:
             return None
         iv = int(dn)
         limit = 10**p - 1
@@ -91,7 +96,7 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
     exp = d.as_tuple().exponent
     if isinstance(exp, int) and exp >= -s:
         return d
-    dn = d.normalize()
+    dn = _strip_trailing_zeros_exact(d)
     nexp = dn.as_tuple().exponent
     return dn if (isinstance(nexp, int) and nexp >= -s) else None
 
@@ -103,10 +108,12 @@ def _sf_decimal_to_int(val: Decimal) -> int | None:
         return 0
     if val.adjusted() > 40:
         return None
-    if val != val.to_integral_value():
+    dn = _strip_trailing_zeros_exact(val)
+    nexp = dn.as_tuple().exponent
+    if not isinstance(nexp, int) or nexp < 0:
         return None
     try:
-        iv = int(val)
+        iv = int(dn)
     except (ValueError, OverflowError):
         return None
     return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
@@ -597,6 +604,19 @@ class SnowflakeDestination:
         now_iso = datetime.now(timezone.utc).isoformat()
         wm_iso = _normalize_utc(watermark_utc).isoformat()
         meta = metadata or {}
+        if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
+            raise ValueError("synced_issues must be an integer.")
+        if not (_SF_INT_MIN <= synced_issues <= _SF_INT_MAX):
+            raise ValueError(f"synced_issues {synced_issues} is out of NUMBER(38,0) range.")
+        since_days_val = meta.get("since_days")
+        if since_days_val is None:
+            since_days = None
+        elif isinstance(since_days_val, bool) or not isinstance(since_days_val, int):
+            raise ValueError("since_days metadata must be an integer.")
+        elif not (_SF_INT_MIN <= since_days_val <= _SF_INT_MAX):
+            raise ValueError(f"since_days {since_days_val} is out of NUMBER(38,0) range.")
+        else:
+            since_days = since_days_val
         row = {
             "source_key": source_key,
             "watermark_utc": wm_iso,
@@ -604,11 +624,7 @@ class SnowflakeDestination:
             "last_run_issues": synced_issues,
             "tier": str(meta["tier"]) if meta.get("tier") is not None else None,
             "is_partial": bool(meta.get("is_partial", False)),
-            "since_days": (
-                int(meta["since_days"])
-                if isinstance(meta.get("since_days"), int) and not isinstance(meta.get("since_days"), bool)
-                else None
-            ),
+            "since_days": since_days,
             "site_host": str(meta["site_host"]) if meta.get("site_host") is not None else None,
         }
         cols = [

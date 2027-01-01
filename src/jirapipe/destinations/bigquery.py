@@ -13,7 +13,11 @@ from typing import Any
 
 from google.cloud import bigquery
 
-from jirapipe.destinations.parquet import _encode_bytes_for_text, _extract_pk_ci
+from jirapipe.destinations.parquet import (
+    _encode_bytes_for_text,
+    _extract_pk_ci,
+    _strip_trailing_zeros_exact,
+)
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
 
 _BQ_INT64_MIN = -(1 << 63)
@@ -21,7 +25,7 @@ _BQ_INT64_MAX = (1 << 63) - 1
 _BQ_BIGNUMERIC_MAX = Decimal(
     "578960446186580977117854925043439539266.34992332820282019728792003956564819967"
 )
-_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*(\d+)\Z")
+_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*([0-9]+)\Z", re.ASCII)
 _BQ_TYPE_ALIASES: dict[str, str] = {
     "FLOAT": "FLOAT64",
     "BOOLEAN": "BOOL",
@@ -76,17 +80,17 @@ def _serialize_bq_numeric(val: Any, ftype: str) -> str | None:
         return None
     if d.is_zero():
         return "0"
-    max_adj = 28 if ftype == "NUMERIC" else 37
+    max_adj = 28 if ftype == "NUMERIC" else 38
     max_scale = 9 if ftype == "NUMERIC" else 38
     adj = d.adjusted()
     if adj > max_adj or adj < -max_scale:
         return None
     exp = d.as_tuple().exponent
-    dn = d.normalize() if (isinstance(exp, int) and exp < -max_scale) else d
+    dn = _strip_trailing_zeros_exact(d) if (isinstance(exp, int) and exp < -max_scale) else d
     nexp = dn.as_tuple().exponent
     if not isinstance(nexp, int) or nexp < -max_scale:
         return None
-    if ftype == "BIGNUMERIC" and abs(dn) > _BQ_BIGNUMERIC_MAX:
+    if ftype == "BIGNUMERIC" and dn.copy_abs() > _BQ_BIGNUMERIC_MAX:
         return None
     return format(dn, "f")
 
@@ -98,10 +102,12 @@ def _safe_decimal_to_int(val: Decimal, min_v: int, max_v: int) -> int | None:
         return 0
     if val.adjusted() > 40:
         return None
-    if val != val.to_integral_value():
+    dn = _strip_trailing_zeros_exact(val)
+    nexp = dn.as_tuple().exponent
+    if not isinstance(nexp, int) or nexp < 0:
         return None
     try:
-        iv = int(val)
+        iv = int(dn)
     except (ValueError, OverflowError):
         return None
     return iv if (min_v <= iv <= max_v) else None
@@ -539,6 +545,19 @@ class BigQueryDestination:
         now_iso = datetime.now(timezone.utc).isoformat()
         wm_iso = _normalize_utc(watermark_utc).isoformat()
         meta = metadata or {}
+        if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
+            raise ValueError("synced_issues must be an integer.")
+        if not (_BQ_INT64_MIN <= synced_issues <= _BQ_INT64_MAX):
+            raise ValueError(f"synced_issues {synced_issues} is out of INT64 range.")
+        since_days_val = meta.get("since_days")
+        if since_days_val is None:
+            since_days = None
+        elif isinstance(since_days_val, bool) or not isinstance(since_days_val, int):
+            raise ValueError("since_days metadata must be an integer.")
+        elif not (_BQ_INT64_MIN <= since_days_val <= _BQ_INT64_MAX):
+            raise ValueError(f"since_days {since_days_val} is out of INT64 range.")
+        else:
+            since_days = since_days_val
         row = {
             "source_key": source_key,
             "watermark_utc": wm_iso,
@@ -546,11 +565,7 @@ class BigQueryDestination:
             "last_run_issues": synced_issues,
             "tier": str(meta["tier"]) if meta.get("tier") is not None else None,
             "is_partial": bool(meta.get("is_partial", False)),
-            "since_days": (
-                int(meta["since_days"])
-                if isinstance(meta.get("since_days"), int) and not isinstance(meta.get("since_days"), bool)
-                else None
-            ),
+            "since_days": since_days,
             "site_host": str(meta["site_host"]) if meta.get("site_host") is not None else None,
         }
         self._merge_rows("_jirapipe_state", "source_key", STATE_SCHEMA, [row])

@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote, urljoin, urlparse
@@ -193,6 +194,38 @@ def _make_pinned_transport() -> httpx.HTTPTransport:
 _VALID_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})
 
 
+@dataclass(frozen=True)
+class _NoProxyRule:
+    wildcard_all: bool = False
+    host: str = ""
+    port: int | None = None
+    is_ip: bool = False
+    wildcard_only: bool = False
+    cidr: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
+
+
+class _NoProxyDispatchTransport(httpx.BaseTransport):
+    """Routes requests directly or via proxy using the single unified NO_PROXY rule parser."""
+
+    def __init__(
+        self,
+        proxy_transport: httpx.BaseTransport,
+        direct_transport: httpx.BaseTransport,
+        rules: list[_NoProxyRule],
+    ) -> None:
+        self._proxy = proxy_transport
+        self._direct = direct_transport
+        self._rules = rules
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if _url_matches_no_proxy_rules(str(request.url), self._rules):
+            return self._direct.handle_request(request)
+        return self._proxy.handle_request(request)
+
+    def close(self) -> None:
+        self._proxy.close()
+
+
 def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
     proxies: dict[str, str] = {}
     for key, scheme in (
@@ -207,68 +240,173 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
         if not raw or not raw.strip():
             continue
         url = raw.strip()
+        if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in url):
+            raise ValueError(f"Invalid proxy URL configured in {key}: contains whitespace or control characters.")
         if scheme not in proxies:
             parsed = urlparse(url)
             pscheme = parsed.scheme.lower()
             if pscheme not in _VALID_PROXY_SCHEMES or not parsed.hostname:
                 raise ValueError(f"Invalid proxy URL configured in {key}.")
+            try:
+                pport = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"Invalid proxy port configured in {key}.") from exc
+            if pport is not None and not (1 <= pport <= 65535):
+                raise ValueError(f"Invalid proxy port {pport} configured in {key}.")
             if pscheme.startswith("socks") and importlib.util.find_spec("socksio") is None:
                 raise ValueError(
                     "SOCKS proxy configured but 'socksio' is not installed. "
                     "Install socksio or use an http/https proxy."
                 )
             proxies[scheme] = url
-    raw_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    raw_no_proxy = (os.environ.get("NO_PROXY") or "").strip() or (os.environ.get("no_proxy") or "").strip()
     no_proxy = [item.strip().lower() for item in raw_no_proxy.split(",") if item.strip()]
     return proxies, no_proxy
 
 
-def _host_matches_no_proxy(host: str, port: int | None, no_proxy: list[str]) -> bool:
-    if not host or not no_proxy:
-        return False
-    low_host = host.rstrip(".").lower()
-    eff_port = port if port is not None else 443
-    for entry in no_proxy:
+def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
+    rules: list[_NoProxyRule] = []
+    for raw in raw_entries:
+        entry = raw.strip().lower()
+        if not entry:
+            continue
         if entry == "*":
+            rules.append(_NoProxyRule(wildcard_all=True))
+            continue
+        if "/" in entry:
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if net.num_addresses == 1:
+                rules.append(_NoProxyRule(host=str(net.network_address), is_ip=True))
+            else:
+                rules.append(_NoProxyRule(cidr=net))
+            continue
+
+        wildcard_only = False
+        if entry.startswith("*."):
+            wildcard_only = True
+            entry = entry[2:]
+        elif entry.startswith("."):
+            entry = entry[1:]
+        if not entry:
+            continue
+
+        port: int | None = None
+        host_part = entry
+        if entry.startswith("["):
+            end_b = entry.find("]")
+            if end_b == -1:
+                continue
+            host_part = entry[1:end_b]
+            tail = entry[end_b + 1 :]
+            if tail:
+                if not tail.startswith(":") or not tail[1:].isdigit():
+                    continue
+                port = int(tail[1:])
+                if not (1 <= port <= 65535):
+                    continue
+            try:
+                ip = ipaddress.ip_address(host_part)
+            except ValueError:
+                continue
+            rules.append(_NoProxyRule(host=str(ip), port=port, is_ip=True))
+            continue
+
+        if entry.count(":") >= 2:
+            try:
+                ip = ipaddress.ip_address(entry)
+            except ValueError:
+                continue
+            rules.append(_NoProxyRule(host=str(ip), is_ip=True))
+            continue
+
+        if entry.count(":") == 1:
+            h_cand, p_cand = entry.rsplit(":", 1)
+            if not p_cand.isdigit():
+                continue
+            port = int(p_cand)
+            if not (1 <= port <= 65535):
+                continue
+            host_part = h_cand
+
+        host_part = host_part.strip().rstrip(".").lower()
+        if not host_part:
+            continue
+        try:
+            ip = ipaddress.ip_address(host_part)
+            rules.append(_NoProxyRule(host=str(ip), port=port, is_ip=True))
+        except ValueError:
+            rules.append(
+                _NoProxyRule(
+                    host=host_part,
+                    port=port,
+                    is_ip=False,
+                    wildcard_only=wildcard_only,
+                )
+            )
+    return rules
+
+
+def _url_matches_no_proxy_rules(target_url: str, rules: list[_NoProxyRule]) -> bool:
+    if not rules:
+        return False
+    parsed = urlparse(target_url)
+    raw_host = (parsed.hostname or "").rstrip(".").lower()
+    if not raw_host:
+        return False
+    try:
+        target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(raw_host)
+        norm_host = str(target_ip)
+    except ValueError:
+        target_ip = None
+        norm_host = raw_host
+    scheme = parsed.scheme.lower()
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        raw_port = None
+    eff_port = raw_port if raw_port is not None else (443 if scheme == "https" else (80 if scheme == "http" else None))
+
+    for rule in rules:
+        if rule.wildcard_all:
             return True
-        pat = entry
-        pat_port: int | None = None
-        if pat.startswith("[") and "]:" in pat:
-            h_part, p_part = pat.rsplit(":", 1)
-            if p_part.isdigit():
-                pat = h_part[1:-1]
-                pat_port = int(p_part)
-        elif pat.count(":") == 1:
-            h_part, p_part = pat.rsplit(":", 1)
-            if p_part.isdigit():
-                pat = h_part
-                pat_port = int(p_part)
-        pat = pat.strip().rstrip(".").lower()
-        if not pat:
+        if rule.port is not None and rule.port != eff_port:
             continue
-        if pat_port is not None and pat_port != eff_port:
-            continue
-        if pat.startswith("."):
-            suffix = pat[1:]
-            if suffix and (low_host == suffix or low_host.endswith(pat)):
+        if rule.cidr is not None:
+            if target_ip is not None and target_ip in rule.cidr:
                 return True
-        elif low_host == pat or low_host.endswith("." + pat):
+            continue
+        if rule.is_ip:
+            if target_ip is not None and norm_host == rule.host:
+                return True
+            continue
+        if rule.wildcard_only:
+            if norm_host.endswith("." + rule.host):
+                return True
+        elif norm_host == rule.host or norm_host.endswith("." + rule.host):
             return True
     return False
+
+
+def _host_matches_no_proxy(host: str, port: int | None, no_proxy: list[str]) -> bool:
+    rules = _parse_no_proxy_rules(no_proxy)
+    if not host or not rules:
+        return False
+    eff_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    eff_port = port if port is not None else 443
+    return _url_matches_no_proxy_rules(f"https://{eff_host}:{eff_port}/", rules)
 
 
 def _proxy_url_for_target(target_url: str) -> str | None:
     proxies, no_proxy = _parse_env_proxies()
     if not proxies:
         return None
-    parsed = urlparse(target_url)
-    host = (parsed.hostname or "").rstrip(".").lower()
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    if _host_matches_no_proxy(host, port, no_proxy):
+    rules = _parse_no_proxy_rules(no_proxy)
+    if _url_matches_no_proxy_rules(target_url, rules):
         return None
+    parsed = urlparse(target_url)
     scheme = parsed.scheme.lower()
     if scheme == "https" and "https" in proxies:
         return proxies["https"]
@@ -282,30 +420,33 @@ def _build_client_transport_kwargs(transport: httpx.BaseTransport | None) -> dic
         return {"transport": transport}
     pinned = _make_pinned_transport()
     proxies, no_proxy = _parse_env_proxies()
-    if not proxies or "*" in no_proxy:
+    rules = _parse_no_proxy_rules(no_proxy)
+    if not proxies or any(r.wildcard_all for r in rules):
         return {"transport": pinned}
+
+    def _wrap(proxy_url: str) -> httpx.BaseTransport:
+        pt = httpx.HTTPTransport(proxy=proxy_url)
+        return _NoProxyDispatchTransport(pt, pinned, rules) if rules else pt
+
     mounts: dict[str, httpx.BaseTransport] = {}
     if "all" in proxies:
-        t_all = httpx.HTTPTransport(proxy=proxies["all"])
-        mounts["all://"] = t_all
+        mounts["all://"] = _wrap(proxies["all"])
     if "http" in proxies:
-        mounts["http://"] = httpx.HTTPTransport(proxy=proxies["http"])
+        mounts["http://"] = _wrap(proxies["http"])
     if "https" in proxies:
-        mounts["https://"] = httpx.HTTPTransport(proxy=proxies["https"])
-    for entry in no_proxy:
-        clean = entry.strip().lstrip(".").rstrip(".").lower()
-        if not clean:
+        mounts["https://"] = _wrap(proxies["https"])
+    for rule in rules:
+        if rule.cidr is not None or rule.port in (80, 443):
             continue
-        if clean.startswith("[") and "]:" in clean:
-            host_only = clean.rsplit(":", 1)[0]
-            mounts[f"all://{host_only}"] = pinned
-        elif clean.count(":") == 1 and clean.rsplit(":", 1)[1].isdigit():
-            h_part, p_part = clean.rsplit(":", 1)
-            mounts[f"all://{h_part}:{p_part}"] = pinned
-            mounts[f"all://*.{h_part}:{p_part}"] = pinned
+        url_host = f"[{rule.host}]" if (rule.is_ip and ":" in rule.host) else rule.host
+        port_sfx = f":{rule.port}" if rule.port is not None else ""
+        if rule.is_ip:
+            mounts[f"all://{url_host}{port_sfx}"] = pinned
+        elif rule.wildcard_only:
+            mounts[f"all://*.{url_host}{port_sfx}"] = pinned
         else:
-            mounts[f"all://{clean}"] = pinned
-            mounts[f"all://*.{clean}"] = pinned
+            mounts[f"all://{url_host}{port_sfx}"] = pinned
+            mounts[f"all://*.{url_host}{port_sfx}"] = pinned
     return {"transport": pinned, "mounts": mounts}
 
 
@@ -880,22 +1021,35 @@ class JiraClient:
                 for pid in (str(v["id"]).strip() if v.get("id") is not None else "" for v in values)
                 if pid
             ]
+            idless_vals = [
+                v for v in values if not (str(v["id"]).strip() if v.get("id") is not None else "")
+            ]
             if page_ids:
+                idless_sig = json.dumps(idless_vals, sort_keys=True, default=str) if idless_vals else None
                 if all(pid in seen_hist_ids for pid in page_ids):
-                    print(
-                        f"[JiraPipe] WARNING: Repeated changelog page detected for issue '{issue_key}'; stopping sub-pagination.",
-                        file=sys.stderr,
-                    )
-                    break
-                fresh_vals: list[dict[str, Any]] = []
-                for v in values:
-                    pid = str(v["id"]).strip() if v.get("id") is not None else ""
-                    if pid:
-                        if pid in seen_hist_ids:
-                            continue
-                        seen_hist_ids.add(pid)
-                    fresh_vals.append(v)
-                all_histories.extend(fresh_vals)
+                    if idless_sig is None or idless_sig in seen_hist_sigs:
+                        print(
+                            f"[JiraPipe] WARNING: Repeated changelog page detected for issue '{issue_key}'; stopping sub-pagination.",
+                            file=sys.stderr,
+                        )
+                        break
+                    seen_hist_sigs.add(idless_sig)
+                    all_histories.extend(idless_vals)
+                else:
+                    include_idless = idless_sig is not None and idless_sig not in seen_hist_sigs
+                    if include_idless and idless_sig is not None:
+                        seen_hist_sigs.add(idless_sig)
+                    fresh_vals: list[dict[str, Any]] = []
+                    for v in values:
+                        pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                        if pid:
+                            if pid in seen_hist_ids:
+                                continue
+                            seen_hist_ids.add(pid)
+                            fresh_vals.append(v)
+                        elif include_idless:
+                            fresh_vals.append(v)
+                    all_histories.extend(fresh_vals)
             else:
                 if values:
                     sig = json.dumps(values, sort_keys=True, default=str)
@@ -977,22 +1131,35 @@ class JiraClient:
                 for pid in (str(v["id"]).strip() if v.get("id") is not None else "" for v in values)
                 if pid
             ]
+            idless_vals = [
+                v for v in values if not (str(v["id"]).strip() if v.get("id") is not None else "")
+            ]
             if page_ids:
+                idless_sig = json.dumps(idless_vals, sort_keys=True, default=str) if idless_vals else None
                 if all(pid in seen_wl_ids for pid in page_ids):
-                    print(
-                        f"[JiraPipe] WARNING: Repeated worklog page detected for issue '{issue_key}'; stopping sub-pagination.",
-                        file=sys.stderr,
-                    )
-                    break
-                fresh_vals: list[dict[str, Any]] = []
-                for v in values:
-                    pid = str(v["id"]).strip() if v.get("id") is not None else ""
-                    if pid:
-                        if pid in seen_wl_ids:
-                            continue
-                        seen_wl_ids.add(pid)
-                    fresh_vals.append(v)
-                all_worklogs.extend(fresh_vals)
+                    if idless_sig is None or idless_sig in seen_wl_sigs:
+                        print(
+                            f"[JiraPipe] WARNING: Repeated worklog page detected for issue '{issue_key}'; stopping sub-pagination.",
+                            file=sys.stderr,
+                        )
+                        break
+                    seen_wl_sigs.add(idless_sig)
+                    all_worklogs.extend(idless_vals)
+                else:
+                    include_idless = idless_sig is not None and idless_sig not in seen_wl_sigs
+                    if include_idless and idless_sig is not None:
+                        seen_wl_sigs.add(idless_sig)
+                    fresh_vals: list[dict[str, Any]] = []
+                    for v in values:
+                        pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                        if pid:
+                            if pid in seen_wl_ids:
+                                continue
+                            seen_wl_ids.add(pid)
+                            fresh_vals.append(v)
+                        elif include_idless:
+                            fresh_vals.append(v)
+                    all_worklogs.extend(fresh_vals)
             else:
                 if values:
                     sig = json.dumps(values, sort_keys=True, default=str)
@@ -1112,13 +1279,11 @@ class JiraClient:
                 return None
             data = _parse_json(resp, "GET /rest/servicedeskapi/servicedesk")
             if not isinstance(data, dict):
-                if start > 0:
-                    print(
-                        "[JiraPipe] WARNING: Non-object JSM service desk page; falling back to per-issue SLA probes.",
-                        file=sys.stderr,
-                    )
-                    return None
-                break
+                print(
+                    "[JiraPipe] WARNING: Non-object JSM service desk page; falling back to per-issue SLA probes.",
+                    file=sys.stderr,
+                )
+                return None
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             page_sig = tuple(

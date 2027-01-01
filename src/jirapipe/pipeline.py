@@ -362,7 +362,7 @@ def run_sync(
             sla_keys: list[str] = []
             for entry in entries:
                 issue = entry["issue"]
-                key = str(issue.get("key") or "")
+                key = str(issue.get("key") or "").strip()
                 proj_obj = (issue.get("fields") or {}).get("project")
                 pkey = str((proj_obj if isinstance(proj_obj, dict) else {}).get("key") or "").upper()
                 if not key:
@@ -375,7 +375,7 @@ def run_sync(
             if sla_keys:
                 slas_by_key = client.get_jsm_slas_batch(sla_keys, max_workers=sla_workers)
                 for entry in entries:
-                    k = str(entry["issue"].get("key") or "")
+                    k = str(entry["issue"].get("key") or "").strip()
                     entry["slas"] = slas_by_key.get(k, [])
 
         batch = transform_issue_batch(

@@ -8,6 +8,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 CUSTOMFIELD_COL_RE = re.compile(r"\Acustomfield_[0-9]+\Z")
@@ -31,12 +32,27 @@ _NESTED_PII_KEYS = frozenset({
 _GENERIC_USER_OBJECT_KEYS = frozenset({"name", "key"})
 _USER_INDICATOR_KEYS = frozenset({
     "accountid", "emailaddress", "email", "displayname", "username",
-    "avatarurls", "accounttype", "active",
+    "avatarurls", "accounttype",
 })
 _USER_LIKE_DICT_KEYS = frozenset({
     "accountid", "emailaddress", "email", "displayname", "username",
     "owner", "author", "approver", "user", "assignee", "reporter", "creator",
+    "avatarurls", "accounttype",
 })
+
+
+def _has_user_self_url(d: dict[str, Any]) -> bool:
+    for k, v in d.items():
+        if str(k).lower() == "self" and isinstance(v, str) and "accountid=" in v.lower():
+            return True
+    return False
+
+
+def _clean_json_str(s: str) -> str:
+    if "\x00" not in s and s.isascii():
+        return s
+    cleaned = s.replace("\x00", "")
+    return cleaned.encode("utf-8", "replace").decode("utf-8")
 _ACCOUNT_ID_QS_RE = re.compile(r"(accountId=)([^&\s]+)", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
@@ -66,18 +82,20 @@ def _sanitize_json_value(val: Any, _depth: int = 0, _max_depth: int = 64) -> Any
         return None
     if val is None or isinstance(val, (bool, int)):
         return val
+    if isinstance(val, Decimal):
+        return str(val) if val.is_finite() else None
     if isinstance(val, float):
         return val if math.isfinite(val) else None
     if isinstance(val, str):
-        return val.replace("\x00", "")
+        return _clean_json_str(val)
     if isinstance(val, dict):
         return {
-            str(k).replace("\x00", ""): _sanitize_json_value(v, _depth=_depth + 1, _max_depth=_max_depth)
+            _clean_json_str(str(k)): _sanitize_json_value(v, _depth=_depth + 1, _max_depth=_max_depth)
             for k, v in val.items()
         }
     if isinstance(val, (list, tuple)):
         return [_sanitize_json_value(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val]
-    return str(val).replace("\x00", "")
+    return _clean_json_str(str(val))
 
 
 def _safe_json_dumps(val: Any, **kwargs: Any) -> str:
@@ -117,8 +135,9 @@ def _redact_nested_pii(val: Any, salt: str, _depth: int = 0, _max_depth: int = 6
     if isinstance(val, dict):
         is_mention = val.get("type") == "mention" and isinstance(val.get("attrs"), dict)
         low_keys = {str(k).lower() for k in val.keys()}
-        dict_is_user_like = bool(
-            low_keys & (_USER_INDICATOR_KEYS | (_NESTED_PII_KEYS - _GENERIC_USER_OBJECT_KEYS))
+        dict_is_user_like = (
+            bool(low_keys & (_USER_INDICATOR_KEYS | (_NESTED_PII_KEYS - _GENERIC_USER_OBJECT_KEYS)))
+            or _has_user_self_url(val)
         )
         out: dict[str, Any] = {}
         for k, v in val.items():
@@ -301,7 +320,10 @@ def extract_adf_text(
     if node is None:
         return None
     if isinstance(node, str):
-        return node.replace("\x00", "")
+        cleaned = node.replace("\x00", "")
+        if pii_salt and "accountid=" in cleaned.lower():
+            return _redact_url_account_id(cleaned, pii_salt)
+        return cleaned
     if not isinstance(node, dict):
         return str(node).replace("\x00", "")
 
@@ -314,7 +336,10 @@ def extract_adf_text(
             ntype = cur.get("type")
             attrs = cur.get("attrs") if isinstance(cur.get("attrs"), dict) else {}
             if ntype == "text" and cur.get("text") is not None:
-                parts.append(str(cur["text"]).replace("\x00", ""))
+                cleaned_txt = str(cur["text"]).replace("\x00", "")
+                if pii_salt and "accountid=" in cleaned_txt.lower():
+                    cleaned_txt = _redact_url_account_id(cleaned_txt, pii_salt)
+                parts.append(cleaned_txt)
             elif ntype == "hardBreak":
                 parts.append("\n")
             elif ntype == "mention":
@@ -403,8 +428,16 @@ def extract_custom_fields_catalog(
     return rows
 
 
-def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_user_field: bool = False) -> Any:
-    """Normalize arbitrary Jira customfield_* values into scalar primitives or JSON strings."""
+def _normalize_customfield_raw(
+    value: Any,
+    *,
+    pii_salt: str | None = None,
+    is_user_field: bool = False,
+    _depth: int = 0,
+    _max_depth: int = 64,
+) -> Any:
+    if _depth > _max_depth:
+        return "[redacted-depth-limit]" if pii_salt else None
     if value is None:
         return None
     if isinstance(value, bool):
@@ -422,9 +455,13 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
         return cleaned
     if isinstance(value, dict):
         if value.get("type") == "doc" and "content" in value:
-            return extract_adf_text(value, pii_salt=pii_salt)
+            return extract_adf_text(value, _max_depth=_max_depth, pii_salt=pii_salt)
         low_keys = {str(k).lower() for k in value.keys()}
-        is_user_like = is_user_field or bool(low_keys & _USER_LIKE_DICT_KEYS)
+        is_user_like = (
+            is_user_field
+            or bool(low_keys & _USER_LIKE_DICT_KEYS)
+            or _has_user_self_url(value)
+        )
         if (
             "value" in value
             and value["value"] is not None
@@ -435,7 +472,10 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
         ):
             child_obj = value["child"]
             child_low_keys = {str(k).lower() for k in child_obj.keys()}
-            child_is_user_like = bool(child_low_keys & _USER_LIKE_DICT_KEYS)
+            child_is_user_like = (
+                bool(child_low_keys & _USER_LIKE_DICT_KEYS)
+                or _has_user_self_url(child_obj)
+            )
             parent_str = str(_strip_nul(str(value["value"])))
             child_str = str(_strip_nul(str(child_obj["value"])))
             if (is_user_like or child_is_user_like) and pii_salt:
@@ -460,17 +500,35 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
             for k, v in value.items():
                 if str(k).lower() == "accountid" and isinstance(v, str) and v:
                     return _hash_pii(v.replace("\x00", ""), pii_salt)
-        out_val = _redact_nested_pii(value, pii_salt) if pii_salt else value
-        return _safe_json_dumps(out_val, separators=(",", ":"), sort_keys=True)
+        return (
+            _redact_nested_pii(value, pii_salt, _depth=_depth + 1, _max_depth=_max_depth)
+            if pii_salt
+            else value
+        )
     if isinstance(value, list):
         if not value:
             return None
-        normalized_items = [
-            normalize_customfield_value(item, pii_salt=pii_salt, is_user_field=is_user_field)
+        return [
+            _normalize_customfield_raw(
+                item,
+                pii_salt=pii_salt,
+                is_user_field=is_user_field,
+                _depth=_depth + 1,
+                _max_depth=_max_depth,
+            )
             for item in value
         ]
-        return _safe_json_dumps(normalized_items, separators=(",", ":"))
     return _strip_nul(str(value))
+
+
+def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_user_field: bool = False) -> Any:
+    """Normalize arbitrary Jira customfield_* values into scalar primitives or JSON strings."""
+    raw = _normalize_customfield_raw(value, pii_salt=pii_salt, is_user_field=is_user_field, _max_depth=63)
+    if isinstance(raw, list):
+        return _safe_json_dumps(raw, separators=(",", ":"))
+    if isinstance(raw, dict):
+        return _safe_json_dumps(raw, separators=(",", ":"), sort_keys=True)
+    return raw
 
 
 def infer_sql_type(schema_type: str | None, value: Any = None) -> str:
@@ -521,8 +579,8 @@ def reconstruct_field_history(
 ) -> list[dict[str, Any]]:
     """Emit full field-history rows including synthesized initial `issue_created` state."""
     active_salt = _require_pii_salt(hash_user_pii, pii_salt)
-    issue_id = _strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))
-    issue_key = _strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))
+    issue_id = str(_strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))).strip()
+    issue_key = str(_strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))).strip()
     stable_ref = issue_id or issue_key
     fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
     created_at = parse_jira_timestamp(fields.get("created")) or synced_at
@@ -819,8 +877,8 @@ def transform_issue_batch(
         worklogs = entry.get("worklogs") or []
         slas = entry.get("slas") or []
 
-        issue_id = _strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))
-        issue_key = _strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))
+        issue_id = str(_strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))).strip()
+        issue_key = str(_strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))).strip()
         stable_ref = issue_id or issue_key
         fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
 
@@ -1012,7 +1070,7 @@ def transform_issue_batch(
         for wl in worklogs:
             if not isinstance(wl, dict):
                 continue
-            wl_id = _strip_nul(str(wl.get("id") if wl.get("id") is not None else ""))
+            wl_id = str(_strip_nul(str(wl.get("id") if wl.get("id") is not None else ""))).strip()
             if not wl_id:
                 continue
             wl_author = wl.get("author") if isinstance(wl.get("author"), dict) else {}
@@ -1045,16 +1103,25 @@ def transform_issue_batch(
         if include_jsm_slas:
             seen_sla_cycles: dict[str, dict[str, Any]] = {}
             used_sla_ids: set[str] = set()
+            # Pass 1: reserve all explicit real SLA IDs so synthetic name:/__sla_idx_ IDs never collide regardless of order.
+            for sla in slas:
+                if not isinstance(sla, dict):
+                    continue
+                raw_sla_id = sla.get("id")
+                if raw_sla_id is not None:
+                    real_id = str(_strip_nul(str(raw_sla_id))).strip()
+                    if real_id:
+                        used_sla_ids.add(real_id)
             for sla_idx, sla in enumerate(slas):
                 if not isinstance(sla, dict):
                     continue
                 raw_sla_id = sla.get("id")
-                if raw_sla_id is not None and str(raw_sla_id) != "":
-                    sla_id = _strip_nul(str(raw_sla_id))
-                    used_sla_ids.add(sla_id)
-                elif sla.get("name"):
-                    cand_name = _strip_nul(str(sla.get("name")))
-                    cand_id = f"name:{cand_name}"
+                real_id = str(_strip_nul(str(raw_sla_id))).strip() if raw_sla_id is not None else ""
+                raw_name = str(_strip_nul(str(sla.get("name")))).strip() if sla.get("name") is not None else ""
+                if real_id:
+                    sla_id = real_id
+                elif raw_name:
+                    cand_id = f"name:{raw_name}"
                     if cand_id in used_sla_ids:
                         suffix = sla_idx
                         while f"{cand_id}#{suffix}" in used_sla_ids:
@@ -1071,7 +1138,7 @@ def transform_issue_batch(
                         cand_id = f"__sla_idx_{suffix}"
                     used_sla_ids.add(cand_id)
                     sla_id = cand_id
-                sla_name = _strip_nul(str(sla.get("name") or sla_id))
+                sla_name = raw_name or sla_id
                 ongoing = sla.get("ongoingCycle")
                 raw_completed = sla.get("completedCycles")
                 completed = [c for c in raw_completed if isinstance(c, dict)] if isinstance(raw_completed, list) else []

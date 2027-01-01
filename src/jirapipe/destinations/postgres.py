@@ -617,8 +617,8 @@ class PostgresDestination:
                         val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
                     elif pg_type in _TEXT_PG_TYPES and isinstance(val, (bytes, bytearray)):
                         val = _encode_bytes_for_text(bytes(val))
-                    elif pg_type in _TEXT_PG_TYPES and not isinstance(val, str):
-                        val = str(val)
+                    elif pg_type in _TEXT_PG_TYPES:
+                        val = (val if isinstance(val, str) else str(val)).replace("\x00", "")
                 tup.append(val)
             values.append(tuple(tup))
 

@@ -27,9 +27,9 @@ _PEM_BLOCK_RE = re.compile(
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
-        ((?:\\*["'])?Authorization(?:\\*["'])?\s*:\s*(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey)(?:\s+|:\s*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
-      | (Bearer(?:\s+|:\s*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
-      | (Basic(?:\s+|:\s*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
+        ((?:\\*["'])?Authorization(?:\\*["'])?\s*:\s*(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey)(?:\s+|:\s*)(?:\\*["'])?)((?:\\(?!["'])|[A-Za-z0-9._~+/=%:;-]){4,})
+      | (Bearer(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
+      | (Basic(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
     )"""
 )
 _JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
@@ -38,31 +38,49 @@ _SINGLE_QUOTED_PASSWORD_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_PASSWORD_RE = re.compile(
-    r"""((?:\\*["'])(?:password|bearer)(?:\\*["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
+    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
     re.IGNORECASE,
 )
-_ESCAPED_JSON_KEY_RE = re.compile(r'(\\+)"(password|bearer)\1"\s*:\s*\1"', re.IGNORECASE)
+_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"\s*:\s*\1"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[A-Za-z_][A-Za-z0-9_.-]*:[ \t]+)|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:(?:[0-9A-Za-z_.:T+-]+[ \t]+){0,3}[A-Za-z_][A-Za-z0-9_.-]*:[ \t]+)|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_PASSWORD_RE = re.compile(
     r"""(?i)([\{,][ \t]*["']?(?:password|bearer)["']?[ \t]*:[ \t]*)(?:"(?:[^"\\]|\\.)*"|'(?:''|[^'])*'|[^,\}\r\n]+)"""
 )
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _strip_yaml_tag_anchor(s: str) -> str:
+    return _YAML_TAG_ANCHOR_PREFIX_RE.sub("", s)
 
 
 def _redact_auth_match(m: re.Match[str]) -> str:
     if m.group(1) is not None:
-        return f"{m.group(1)} ***"
+        prefix = m.group(1)
+        return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
     if m.group(3) is not None:
-        return f"{m.group(3)} ***"
+        prefix = m.group(3)
+        return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
     prefix = m.group(5) or ""
     tok = m.group(6) or ""
-    has_non_alpha = any(not c.isalpha() for c in tok)
-    has_mixed_case = any("a" <= c <= "z" for c in tok) and any("A" <= c <= "Z" for c in tok)
+    tok_core = tok[:-1] if len(tok) > 1 and tok[-1] in ".:," else tok
+    has_non_alpha = any(not c.isalpha() for c in tok_core)
+    is_title_word = (
+        len(tok_core) >= 2
+        and tok_core[0].isupper()
+        and tok_core[1:].islower()
+        and tok_core.isalpha()
+    )
+    has_mixed_case = (
+        any("a" <= c <= "z" for c in tok_core)
+        and any("A" <= c <= "Z" for c in tok_core)
+        and not is_title_word
+    )
     if has_non_alpha or has_mixed_case:
-        return f"{prefix} ***"
+        return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
     return m.group(0)
 
 
@@ -73,6 +91,84 @@ def _is_closing_escaped_quote(bs_count: int, open_bs: int) -> bool:
         step = 2 * (open_bs + 1)
         return (bs_count - open_bs) % step == 0
     return bs_count == open_bs
+
+
+def _looks_like_real_host(seg: str) -> bool:
+    if not seg or any(ch.isspace() or ch in "'\"\\/" for ch in seg):
+        return False
+    if seg.startswith("["):
+        end_b = seg.find("]")
+        if end_b == -1:
+            return False
+        rest = seg[end_b + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit() and 1 <= int(rest[1:]) <= 65535):
+            return False
+        return ":" in seg[1:end_b]
+    host = seg
+    has_port = False
+    if ":" in seg:
+        if seg.count(":") != 1:
+            return False
+        h, p = seg.split(":", 1)
+        if not p.isdigit() or not (1 <= int(p) <= 65535):
+            return False
+        host = h
+        has_port = True
+    low = host.rstrip(".").lower()
+    if not low:
+        return False
+    if low == "localhost" or has_port:
+        return True
+    if "." in low and all(lbl and all(c.isalnum() or c == "-" for c in lbl) for lbl in low.split(".")):
+        return True
+    return False
+
+
+def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, int] | None:
+    if auth_start >= end or text[auth_start] == "[":
+        return None
+    colon = text.find(":", auth_start, end)
+    if colon == -1 or any(bad in text[auth_start:colon] for bad in ("/", "?", "#", "'", '"', "@", "[")):
+        return None
+    ats: list[int] = []
+    search_pos = colon + 1
+    while search_pos < end:
+        idx = text.find("@", search_pos, end)
+        if idx == -1:
+            break
+        ats.append(idx)
+        search_pos = idx + 1
+    if not ats:
+        return None
+    if len(ats) == 1:
+        return (colon + 1, ats[0]) if colon + 1 < ats[0] else None
+
+    def _host_seg(at_pos: int) -> tuple[int, str]:
+        d = end
+        for delim in ("/", "?", "#"):
+            p = text.find(delim, at_pos + 1, d)
+            if p != -1:
+                d = p
+        return d, text[at_pos + 1 : d]
+
+    chosen_at = ats[0]
+    for i, at_pos in enumerate(ats):
+        d, seg = _host_seg(at_pos)
+        if d >= ats[-1]:
+            if _looks_like_real_host(seg) or not any(ch in text[ats[0] : ats[-1]] for ch in ("/", "?", "#")):
+                chosen_at = ats[-1]
+            break
+        if _looks_like_real_host(seg):
+            if d < end and text[d] in ("?", "#"):
+                chosen_at = at_pos
+                break
+            if any(_looks_like_real_host(_host_seg(later)[1]) for later in ats[i + 1 :]):
+                continue
+            chosen_at = at_pos
+            break
+    if colon + 1 >= chosen_at:
+        return None
+    return (colon + 1, chosen_at)
 
 
 def _redact_uri_passwords(text: str) -> str:
@@ -101,32 +197,40 @@ def _redact_uri_passwords(text: str) -> str:
             continue
         auth_start = sep + 3
         open_q = text[s - 1] if (s > 0 and text[s - 1] in ('"', "'")) else ""
-        # Find boundary of this URI token without stopping early on unencoded ?, #, or inner quotes
+        # Find boundary of this URI token, backing up before a consecutive embedded URI scheme
         next_sep = text.find("://", auth_start)
-        end = n if next_sep == -1 else next_sep
+        if next_sep != -1:
+            ns = next_sep
+            while ns > auth_start and (text[ns - 1].isalnum() or text[ns - 1] in "+.-"):
+                ns -= 1
+            if ns > auth_start and ns < next_sep and text[ns].isascii() and text[ns].isalpha():
+                end = ns
+            else:
+                end = next_sep
+        else:
+            end = n
         i = auth_start
         while i < end:
             ch = text[i]
             if ch in " \t\r\n\v\f":
                 end = i
                 break
-            if open_q and ch == open_q and (i == auth_start or text[i - 1] != "\\"):
+            if (
+                open_q
+                and ch == open_q
+                and (i == auth_start or text[i - 1] != "\\")
+                and (i + 1 >= end or text[i + 1] in " \t\r\n\v\f,;)}]>")
+            ):
                 end = i
                 break
             i += 1
-        colon = text.find(":", auth_start, end)
-        if colon != -1 and not any(bad in text[auth_start:colon] for bad in ("/", "?", "#", "'", '"', "@")):
-            first_at = text.find("@", colon + 1, end)
-            if first_at != -1:
-                path_start = text.find("/", first_at + 1, end)
-                if path_start == -1:
-                    path_start = end
-                last_at = text.rfind("@", colon + 1, path_start)
-                if last_at != -1 and colon + 1 < last_at:
-                    out.append(text[pos : colon + 1])
-                    out.append("***@")
-                    pos = last_at + 1
-                    continue
+        span = _find_uri_password_span(text, auth_start, end)
+        if span is not None:
+            pw_start, at_pos = span
+            out.append(text[pos:pw_start])
+            out.append("***@")
+            pos = at_pos + 1
+            continue
         out.append(text[pos:end])
         pos = max(end, auth_start)
     return "".join(out)
@@ -142,19 +246,10 @@ def _extract_uri_password_linear(dsn: str) -> str | None:
         if dsn[i] in " \t\r\n\v\f":
             end = i
             break
-    colon = dsn.find(":", auth_start, end)
-    if colon == -1 or any(bad in dsn[auth_start:colon] for bad in ("/", "?", "#", "'", '"', "@")):
+    span = _find_uri_password_span(dsn, auth_start, end)
+    if span is None:
         return None
-    first_at = dsn.find("@", colon + 1, end)
-    if first_at == -1:
-        return None
-    path_start = dsn.find("/", first_at + 1, end)
-    if path_start == -1:
-        path_start = end
-    last_at = dsn.rfind("@", colon + 1, path_start)
-    if last_at == -1 or colon + 1 >= last_at:
-        return None
-    return dsn[colon + 1 : last_at]
+    return dsn[span[0] : span[1]]
 
 
 def _redact_escaped_json_password(text: str) -> str:
@@ -220,6 +315,7 @@ def _redact_yaml_passwords(text: str) -> str:
             val_no_comment = val
         # Empty inline value (including comment-only): redact indented scalars or same-indent sequence items
         if not val_no_comment.strip():
+            is_list_item_key = prefix.lstrip(" \t").startswith("- ")
             out.append(line)
             i += 1
             open_q = ""
@@ -248,17 +344,21 @@ def _redact_yaml_passwords(text: str) -> str:
                     out.append(f"{nxt_s[:nxt_indent]}***{nxt_eol}")
                     i += 1
                     continue
-                if nxt_indent > base_indent or (nxt_indent == base_indent and nxt_trim.startswith("- ")):
-                    if nxt_trim and nxt_trim[0] in ('"', "'"):
-                        q = nxt_trim[0]
+                if nxt_indent > base_indent or (
+                    not is_list_item_key and nxt_indent == base_indent and nxt_trim.startswith("- ")
+                ):
+                    scalar_part = nxt_trim[2:].lstrip(" \t") if nxt_trim.startswith("- ") else nxt_trim
+                    scalar_part = _strip_yaml_tag_anchor(scalar_part)
+                    if scalar_part and scalar_part[0] in ('"', "'"):
+                        q = scalar_part[0]
                         closed = False
                         j = 1
-                        while j < len(nxt_trim):
-                            if q == '"' and nxt_trim[j] == "\\":
+                        while j < len(scalar_part):
+                            if q == '"' and scalar_part[j] == "\\":
                                 j += 2
-                            elif q == "'" and nxt_trim[j] == "'" and j + 1 < len(nxt_trim) and nxt_trim[j + 1] == "'":
+                            elif q == "'" and scalar_part[j] == "'" and j + 1 < len(scalar_part) and scalar_part[j + 1] == "'":
                                 j += 2
-                            elif nxt_trim[j] == q:
+                            elif scalar_part[j] == q:
                                 closed = True
                                 break
                             else:
@@ -289,17 +389,18 @@ def _redact_yaml_passwords(text: str) -> str:
                 else:
                     break
             continue
-        # Multiline quoted YAML scalar
-        if val[0] in ('"', "'"):
-            q = val[0]
+        # Multiline quoted YAML scalar (including optional tags/anchors before quote)
+        val_stripped = _strip_yaml_tag_anchor(val.lstrip(" \t"))
+        if val_stripped and val_stripped[0] in ('"', "'"):
+            q = val_stripped[0]
             closed = False
             j = 1
-            while j < len(val):
-                if q == '"' and val[j] == "\\":
+            while j < len(val_stripped):
+                if q == '"' and val_stripped[j] == "\\":
                     j += 2
-                elif q == "'" and val[j] == "'" and j + 1 < len(val) and val[j + 1] == "'":
+                elif q == "'" and val_stripped[j] == "'" and j + 1 < len(val_stripped) and val_stripped[j + 1] == "'":
                     j += 2
-                elif val[j] == q:
+                elif val_stripped[j] == q:
                     closed = True
                     break
                 else:
@@ -375,21 +476,31 @@ def _redact_password_kv(text: str) -> str:
             while i < n and text[i] == "\\":
                 i += 1
             bs_count = i - bs_start
-            if bs_count % 2 == 1 and i < n and text[i] in ("'", '"'):
+            if i < n and text[i] in ("'", '"'):
                 quote = text[i]
                 i += 1
-                while i < n:
-                    if text[i] == "\\":
-                        inner_bs_start = i
-                        while i < n and text[i] == "\\":
+                if bs_count % 2 == 1:
+                    while i < n:
+                        if text[i] == "\\":
+                            inner_bs_start = i
+                            while i < n and text[i] == "\\":
+                                i += 1
+                            inner_bs_count = i - inner_bs_start
+                            if i < n and text[i] == quote:
+                                i += 1
+                                if _is_closing_escaped_quote(inner_bs_count, bs_count):
+                                    break
+                        else:
                             i += 1
-                        inner_bs_count = i - inner_bs_start
-                        if i < n and text[i] == quote:
+                else:
+                    while i < n:
+                        if text[i] == "\\":
+                            i += 2
+                        elif text[i] == quote:
                             i += 1
-                            if _is_closing_escaped_quote(inner_bs_count, bs_count):
-                                break
-                    else:
-                        i += 1
+                            break
+                        else:
+                            i += 1
                 out.append("***")
                 pos = min(i, n)
                 continue
@@ -408,23 +519,29 @@ def _extract_dsn_secrets(dsn: str | None) -> list[str]:
     if not dsn or "://" not in dsn:
         return []
     out: list[str] = []
+    pw_candidates: list[str] = []
+    lin_pw = _extract_uri_password_linear(dsn)
+    if lin_pw:
+        pw_candidates.append(lin_pw)
     try:
-        pw = urlparse(dsn).password
+        parsed_pw = urlparse(dsn).password
     except ValueError:
-        pw = _extract_uri_password_linear(dsn)
-    if not pw:
-        pw = _extract_uri_password_linear(dsn)
-    if pw:
+        parsed_pw = None
+    if parsed_pw and parsed_pw not in pw_candidates:
+        pw_candidates.append(parsed_pw)
+    for pw in pw_candidates:
         cur = pw
-        out.append(cur)
+        if cur not in out:
+            out.append(cur)
         for _ in range(6):
             decoded = unquote(cur)
             if not decoded or decoded == cur:
                 break
-            out.append(decoded)
+            if decoded not in out:
+                out.append(decoded)
             cur = decoded
         encoded = quote(cur, safe="")
-        if encoded and encoded != cur:
+        if encoded and encoded != cur and encoded not in out:
             out.append(encoded)
     return out
 

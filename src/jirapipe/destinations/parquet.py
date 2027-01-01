@@ -53,16 +53,39 @@ _UTC_TZ_ALIASES = frozenset({"UTC", "+00:00", "ETC/UTC", "Z", "GMT", "ETC/GMT", 
 def _pk_str(val: Any) -> str:
     if val is None or isinstance(val, bool):
         return ""
-    s = str(val)
+    s = str(val).replace("\x00", "")
     return "" if not s.strip() else s
 
 
 def _extract_pk_ci(row: dict[str, Any], pk: str) -> str:
     if pk in row:
-        return _pk_str(row[pk])
+        exact = _pk_str(row[pk])
+        if exact:
+            return exact
     pk_low = pk.lower()
-    val = next((v for k, v in row.items() if str(k).lower() == pk_low), None)
-    return _pk_str(val)
+    for k, v in row.items():
+        if str(k).lower() == pk_low:
+            cand = _pk_str(v)
+            if cand:
+                return cand
+    return ""
+
+
+def _strip_trailing_zeros_exact(d: Decimal) -> Decimal:
+    """Losslessly strip trailing fractional/integer zeros without touching decimal context precision."""
+    if not d.is_finite():
+        return d
+    tup = d.as_tuple()
+    exp = tup.exponent
+    if not isinstance(exp, int):
+        return d
+    digits = list(tup.digits)
+    if not digits or all(dig == 0 for dig in digits):
+        return Decimal(0)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    return Decimal((tup.sign, tuple(digits), exp))
 
 
 def _encode_bytes_for_text(raw_b: bytes) -> str:
