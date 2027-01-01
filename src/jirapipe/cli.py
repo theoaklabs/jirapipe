@@ -26,10 +26,28 @@ _URI_PASSWORD_RE = re.compile(
     r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]*:)([^/\s]+)(@)"
 )
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
-_AUTH_HEADER_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}")
+_AUTH_HEADER_TOKEN_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)(?:\s+|:\s*)[A-Za-z0-9._~+/=%:-]{4,}"
+)
 _JSON_PASSWORD_RE = re.compile(r'("password"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
+_ESCAPED_JSON_PASSWORD_RE = re.compile(
+    r'(\\"password\\"\s*:\s*\\")((?:[^"\\]|\\\\\\"|\\\\[^"\\]|\\[^"\\])*)(\\")',
+    re.IGNORECASE,
+)
+_SINGLE_QUOTED_PASSWORD_RE = re.compile(
+    r"('password'\s*:\s*')((?:[^'\\]|\\.)*)(')",
+    re.IGNORECASE,
+)
+_NUMERIC_PASSWORD_RE = re.compile(
+    r'("password"\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?)',
+    re.IGNORECASE,
+)
+_YAML_PASSWORD_RE = re.compile(
+    r"""(?im)^(\s*password\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)"""
+)
+_PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
 def _redact_password_kv(text: str) -> str:
@@ -108,22 +126,33 @@ def _extract_dsn_secrets(dsn: str | None) -> list[str]:
         pw = urlparse(dsn).password
     except ValueError:
         pw = None
+        m = _URI_PASSWORD_RE.search(dsn)
+        if m:
+            pw = m.group(2)
     if pw:
-        out.append(pw)
-        decoded = unquote(pw)
-        if decoded and decoded != pw:
+        cur = pw
+        out.append(cur)
+        for _ in range(3):
+            decoded = unquote(cur)
+            if not decoded or decoded == cur:
+                break
             out.append(decoded)
+            cur = decoded
     return out
 
 
 def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None) -> str:
-    """Strip DSN passwords, PEM keys, auth headers, JSON/kv passwords, and configured secrets."""
+    """Strip DSN passwords, PEM keys, auth headers, JSON/YAML/kv passwords, and configured secrets."""
     text = str(message)
     text = _PEM_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "://" in text:
         text = _URI_PASSWORD_RE.sub(r"\1***\3", text)
     text = _AUTH_HEADER_TOKEN_RE.sub(r"\1 ***", text)
     text = _JSON_PASSWORD_RE.sub(r"\1***\3", text)
+    text = _ESCAPED_JSON_PASSWORD_RE.sub(r"\1***\3", text)
+    text = _SINGLE_QUOTED_PASSWORD_RE.sub(r"\1***\3", text)
+    text = _NUMERIC_PASSWORD_RE.sub(r"\1***", text)
+    text = _YAML_PASSWORD_RE.sub(r"\1***", text)
     text = _redact_password_kv(text)
 
     pg_dsn = os.environ.get("POSTGRES_DSN")
@@ -163,7 +192,10 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
         reverse=True,
     )
     for secret in unique_secrets:
-        text = text.replace(secret, "***")
+        if _PCT_HEX_RE.search(secret):
+            text = re.sub(re.escape(secret), "***", text, flags=re.IGNORECASE)
+        else:
+            text = text.replace(secret, "***")
     return text
 
 
@@ -540,10 +572,19 @@ def sync(
         raise click.ClickException("--postgres-dsn or POSTGRES_DSN is required for --dest postgres.")
     if dest == "bigquery" and not bq_project:
         raise click.ClickException("--bq-project or BQ_PROJECT is required for --dest bigquery.")
-    if dest == "snowflake" and (not sf_account or not sf_user or not sf_database):
-        raise click.ClickException(
-            "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
-        )
+    if dest == "snowflake":
+        if not sf_account or not sf_user or not sf_database:
+            raise click.ClickException(
+                "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
+            )
+        if not (
+            (sf_password and sf_password.strip())
+            or (sf_private_key_path and sf_private_key_path.strip())
+            or (sf_private_key_pem and sf_private_key_pem.strip())
+        ):
+            raise click.ClickException(
+                "Snowflake authentication requires --sf-password, --sf-private-key-path, or --sf-private-key-pem."
+            )
 
     if entitlements.tier == "free":
         click.echo(

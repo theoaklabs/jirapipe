@@ -32,6 +32,7 @@ SELECT
     -- BigQuery: TIMESTAMP_DIFF(COALESCE(e.exited_at, CURRENT_TIMESTAMP()), e.entered_at, SECOND) / 3600.0
     -- Snowflake: DATEDIFF('second', e.entered_at, COALESCE(e.exited_at, CURRENT_TIMESTAMP())) / 3600.0
     CASE
+        WHEN e.entered_at IS NULL THEN NULL
         WHEN COALESCE(e.exited_at, CURRENT_TIMESTAMP) >= e.entered_at
         THEN ROUND(
             EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0,

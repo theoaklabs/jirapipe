@@ -266,14 +266,21 @@ runs:
           if [ -n "${RUNNER_TEMP:-}" ] && [ -d "${RUNNER_TEMP}" ]; then
             RUNNER_TEMP_ABS="$(realpath "${RUNNER_TEMP}")"
           fi
+          if [ -n "${RUNNER_TEMP_ABS}" ]; then
+            # Always mount $RUNNER_TEMP at identical path so GCP WIF external_account token files resolve,
+            # even when the credential JSON itself resides inside $WORKSPACE.
+            DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_ABS}:ro")
+            RUNNER_TEMP_NORM="${RUNNER_TEMP%/}"
+            if [ "${RUNNER_TEMP_NORM}" != "${RUNNER_TEMP_ABS}" ]; then
+              DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_NORM}:ro")
+            fi
+          fi
           case "${CRED_ABS}" in
             "${WORKSPACE}/"*)
               export GOOGLE_APPLICATION_CREDENTIALS="/data/${CRED_ABS#"${WORKSPACE}/"}"
               ;;
             *)
               if [ -n "${RUNNER_TEMP_ABS}" ] && [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]]; then
-                # Mount $RUNNER_TEMP at identical path so GCP WIF external_account token files resolve.
-                DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_ABS}:ro")
                 export GOOGLE_APPLICATION_CREDENTIALS="${CRED_ABS}"
               else
                 DOCKER_EXTRA_MOUNTS+=(-v "${CRED_ABS}:/run/secrets/gcp-creds.json:ro")

@@ -413,7 +413,7 @@ def test_high_7_8_9_10_tier_cap_partial_license_max_sites_cf_cap_and_jql(tmp_pat
             r1 = run_sync(client, dest, ent, projects=["ENG"], max_runtime_minutes=1e-9)
             assert r1.timed_out is True and r1.issues_fetched == 1
             r2 = run_sync(client, dest, ent, projects=["ENG"])
-            assert r2.truncated_by_tier_limit is True and r2.issues_fetched == 1
+            assert r2.truncated_by_tier_limit is True and r2.issues_fetched == 2
 
 
 def test_medium_misc_history_audit_ratelimit_and_site_probe():

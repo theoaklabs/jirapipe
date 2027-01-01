@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -216,7 +217,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return bool(val)
     if norm_type == "DATE":
         if isinstance(val, datetime):
-            return val.date().isoformat()
+            return _normalize_utc(val).date().isoformat()
         if isinstance(val, date):
             return val.isoformat()
         cand = str(val).strip()
@@ -380,8 +381,11 @@ class SnowflakeDestination:
             for row in cur.fetchall() or []:
                 col_name = str(row[0]).lower()
                 dtype = str(row[1]).upper()
-                if dtype == "NUMBER" and len(row) >= 4 and row[2] is not None and row[3] is not None:
-                    dtype = f"NUMBER({int(row[2])},{int(row[3])})"
+                if dtype == "NUMBER":
+                    if len(row) >= 4 and row[2] is not None and row[3] is not None:
+                        dtype = f"NUMBER({int(row[2])},{int(row[3])})"
+                    else:
+                        dtype = "DOUBLE"
                 self._issue_columns[col_name] = dtype
             self._safe_commit()
         except Exception:
@@ -414,6 +418,14 @@ class SnowflakeDestination:
         try:
             cur.execute(f'SELECT "SOURCE_KEY" FROM {self._fq("_JIRAPIPE_STATE")}')
             return [str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None]
+        finally:
+            cur.close()
+
+    def get_existing_issue_ids(self) -> set[str]:
+        cur = self.conn.cursor()
+        try:
+            cur.execute(f'SELECT "ISSUE_ID" FROM {self._fq("ISSUES")}')
+            return {str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None and str(r[0]) != ""}
         finally:
             cur.close()
 
@@ -511,9 +523,10 @@ class SnowflakeDestination:
             return 0
         deduped_by_pk: dict[str, dict[str, Any]] = {}
         for r in rows:
-            key = str(r.get(pk) or "")
-            if key:
-                deduped_by_pk[key] = r
+            raw_key = r.get(pk)
+            if raw_key is None or raw_key == "":
+                continue
+            deduped_by_pk[str(raw_key)] = r
         deduped = list(deduped_by_pk.values())
         if not deduped:
             return 0
@@ -556,8 +569,11 @@ class SnowflakeDestination:
         finally:
             try:
                 cur.execute(f"DROP TABLE IF EXISTS {stg_fq}")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(
+                    f"[JiraPipe] WARNING: Failed to drop Snowflake staging table '{stg_fq}': {exc}",
+                    file=sys.stderr,
+                )
             cur.close()
         return len(deduped)
 
@@ -597,6 +613,7 @@ class SnowflakeDestination:
     def finalize(self) -> None:
         """Evolve dynamic columns and execute one staging MERGE per table."""
         if not self._pending_rows:
+            self._pending_customfield_types.clear()
             return
         try:
             self.evolve_customfield_columns(self._pending_customfield_types)

@@ -68,6 +68,8 @@ class S3ParquetDestination:
                 fs_kwargs["region"] = region
             if endpoint_url:
                 ep = endpoint_url.strip()
+                if any(ch.isspace() or ord(ch) < 32 for ch in ep):
+                    raise ValueError("S3 endpoint_url must not contain whitespace or control characters.")
                 parsed_ep = urlparse(ep if "://" in ep else f"https://{ep}")
                 if (
                     "@" in parsed_ep.netloc
@@ -76,6 +78,8 @@ class S3ParquetDestination:
                     or parsed_ep.password is not None
                 ):
                     raise ValueError("S3 endpoint_url must not contain embedded userinfo credentials.")
+                if parsed_ep.query or parsed_ep.fragment:
+                    raise ValueError("S3 endpoint_url must not contain query parameters or fragments.")
                 scheme = parsed_ep.scheme.lower()
                 if scheme not in ("http", "https"):
                     raise ValueError(f"Unsupported S3 endpoint_url scheme '{parsed_ep.scheme}'.")
@@ -146,6 +150,26 @@ class S3ParquetDestination:
 
     def list_source_keys(self) -> list[str]:
         return list(self._load_state().keys())
+
+    def get_existing_issue_ids(self) -> set[str]:
+        ids: set[str] = set()
+        issues_prefix = self._object_path("issues")
+        info = self.fs.get_file_info(issues_prefix)
+        if info.type != pafs.FileType.Directory:
+            return ids
+        selector = pafs.FileSelector(issues_prefix, recursive=True)
+        for entry in self.fs.get_file_info(selector):
+            if entry.type != pafs.FileType.File or not entry.path.endswith("part-00000.parquet"):
+                continue
+            try:
+                with self.fs.open_input_file(entry.path) as fh:
+                    tbl = pq.read_table(fh, columns=["issue_id"])
+                for val in tbl["issue_id"].to_pylist():
+                    if val is not None and str(val) != "":
+                        ids.add(str(val))
+            except Exception:
+                continue
+        return ids
 
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
         state = self._load_state()
@@ -255,17 +279,22 @@ class S3ParquetDestination:
 
                 written = 0
                 for rel, rows in by_target.items():
-                    written += self._stage_chunk(rel, "issue_id", rows)
+                    self._stage_chunk(rel, "issue_id", rows)
+                    written += sum(1 for r in rows if r.get("issue_id") not in (None, ""))
                 counts["issues"] = written
             else:
-                counts["issues"] = self._stage_chunk("issues/part-00000.parquet", "issue_id", batch.issues)
+                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                if valid_issues:
+                    self._stage_chunk("issues/part-00000.parquet", "issue_id", valid_issues)
+                counts["issues"] = len(valid_issues)
 
         for table_name, pk in TABLE_PKS.items():
             if table_name == "issues":
                 continue
-            rows = getattr(batch, table_name, [])
+            rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
             if rows:
-                counts[table_name] = self._stage_chunk(f"{table_name}/part-00000.parquet", pk, rows)
+                self._stage_chunk(f"{table_name}/part-00000.parquet", pk, rows)
+                counts[table_name] = len(rows)
 
         return counts
 
@@ -287,7 +316,7 @@ class S3ParquetDestination:
                         r for r in incoming_rows
                         if not r.get("issue_id") or winning_rel_by_id.get(str(r.get("issue_id"))) == rel_target
                     ]
-                    if not incoming_rows and existing_table is None:
+                    if not incoming_rows:
                         continue
                 merged = merge_arrow_tables(existing_table, incoming_rows, pk)
                 if merged is not None:

@@ -66,7 +66,7 @@ def _extract_site_host(source_key: str) -> str:
 
 
 def _validate_jql_filter(jql_filter: str) -> str:
-    """Validate balanced parentheses and reject unquoted ORDER BY outside string literals."""
+    """Validate balanced parentheses and reject unquoted ORDER BY outside Jira JQL string literals."""
     cleaned = jql_filter.strip()
     depth = 0
     in_quote: str | None = None
@@ -80,9 +80,6 @@ def _validate_jql_filter(jql_filter: str) -> str:
                 i += 2
                 continue
             if ch == in_quote:
-                if i + 1 < n and cleaned[i + 1] == in_quote:
-                    i += 2
-                    continue
                 in_quote = None
                 unquoted_parts.append(" ")
             i += 1
@@ -122,7 +119,10 @@ def format_jql_watermark(watermark_utc: datetime, tz_name: str, overlap_minutes:
         if watermark_utc.tzinfo is None
         else watermark_utc.astimezone(timezone.utc)
     )
-    shifted_utc = aware_wm - timedelta(minutes=overlap_minutes)
+    try:
+        shifted_utc = aware_wm - timedelta(minutes=overlap_minutes)
+    except OverflowError:
+        shifted_utc = aware_wm
     try:
         tz: Any = ZoneInfo(tz_name)
     except Exception:
@@ -132,12 +132,13 @@ def format_jql_watermark(watermark_utc: datetime, tz_name: str, overlap_minutes:
         )
         tz = timezone.utc
 
-    # Widen overlap during fall-back DST transitions where local wall-clock times repeat.
-    off_before = (shifted_utc - timedelta(hours=2)).astimezone(tz).utcoffset()
-    off_after = (shifted_utc + timedelta(hours=2)).astimezone(tz).utcoffset()
-    if off_before is not None and off_after is not None and off_before > off_after:
-        extra = off_before - off_after
-        shifted_utc = shifted_utc - extra
+    try:
+        off_before = (shifted_utc - timedelta(hours=2)).astimezone(tz).utcoffset()
+        off_after = (shifted_utc + timedelta(hours=2)).astimezone(tz).utcoffset()
+        if off_before is not None and off_after is not None and off_before > off_after:
+            shifted_utc = shifted_utc - (off_before - off_after)
+    except OverflowError:
+        pass
 
     local_dt = shifted_utc.astimezone(tz)
     return local_dt.strftime("%Y-%m-%d %H:%M")
@@ -230,7 +231,7 @@ def run_sync(
     raw_site = client.site_url.rstrip("/")
     scope_tail = [",".join(proj_list) or "ALL"]
     if client.cloud_id:
-        scope_tail.append(f"cloud:{client.cloud_id}")
+        scope_tail.append(f"cloud:{client.cloud_id.lower()}")
     if jql_filter and jql_filter.strip():
         scope_tail.append(f"jql:{jql_filter.strip()}")
     source_key = "::".join([norm_site, *scope_tail])
@@ -268,9 +269,18 @@ def run_sync(
     if prior_watermark is None and legacy_source_key:
         prior_watermark = destination.get_watermark(legacy_source_key)
 
+    # Track distinct issue IDs persisted in the destination when supported so max_issues
+    # is enforced accurately across multiple project scopes AND overlap-window resumes.
+    get_ids_fn = getattr(destination, "get_existing_issue_ids", None)
+    has_id_tracker = entitlements.max_issues is not None and callable(get_ids_fn)
+    known_issue_ids: set[str] = set()
+    if has_id_tracker:
+        known_issue_ids = {str(i) for i in get_ids_fn() if i}
+
     prior_partial_issues = 0
     if (
-        not full_refresh
+        not has_id_tracker
+        and not full_refresh
         and not is_free_to_paid
         and isinstance(state_meta, dict)
         and state_meta.get("is_partial")
@@ -328,7 +338,11 @@ def run_sync(
             "is_partial": is_partial,
             "since_days": since_days,
             "site_host": current_host,
-            "partial_issues": (prior_partial_issues + issues_fetched) if is_partial else 0,
+            "partial_issues": (
+                len(known_issue_ids)
+                if has_id_tracker
+                else ((prior_partial_issues + issues_fetched) if is_partial else 0)
+            ),
         }
 
     def flush(entries: list[dict]) -> None:
@@ -389,18 +403,23 @@ def run_sync(
             )
 
     for issue in client.iter_issues_jql(jql, expand_changelog=want_history, page_size=min(100, batch_size)):
-        if (
-            entitlements.max_issues is not None
-            and (prior_partial_issues + issues_fetched) >= entitlements.max_issues
-        ):
-            truncated = True
-            break
+        issue_id_str = str(issue.get("id") if issue.get("id") is not None else (issue.get("key") or ""))
+        if entitlements.max_issues is not None:
+            if has_id_tracker:
+                if issue_id_str not in known_issue_ids and len(known_issue_ids) >= entitlements.max_issues:
+                    truncated = True
+                    break
+            elif (prior_partial_issues + issues_fetched) >= entitlements.max_issues:
+                truncated = True
+                break
         if deadline is not None and issues_fetched > 0 and time.monotonic() >= deadline:
             timed_out = True
             break
 
         issues_fetched += 1
-        issue_ref = str(issue.get("id") or issue.get("key") or "")
+        if has_id_tracker and issue_id_str:
+            known_issue_ids.add(issue_id_str)
+        issue_ref = str(issue.get("id") if issue.get("id") is not None else (issue.get("key") or ""))
         histories = (
             client.get_full_changelog(issue_ref, issue.get("changelog")) if want_history else []
         )

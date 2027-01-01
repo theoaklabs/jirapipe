@@ -1,5 +1,6 @@
 -- JiraPipe Analytics Starter Pack: Jira Service Management (JSM) SLA Compliance
 -- Averages elapsed and goal minutes over completed cycles so open tickets do not skew metrics.
+-- Note: breached_cycles counts all cycles (ongoing + completed); compliance_pct measures completed cycles.
 
 SELECT
     c.sla_name,
@@ -8,7 +9,7 @@ SELECT
     SUM(CASE WHEN c.is_completed THEN 1 ELSE 0 END) AS completed_cycles,
     SUM(CASE WHEN c.breached THEN 1 ELSE 0 END) AS breached_cycles,
     ROUND(
-        100.0 * SUM(CASE WHEN c.is_completed AND NOT c.breached THEN 1 ELSE 0 END)
+        100.0 * SUM(CASE WHEN c.is_completed AND NOT COALESCE(c.breached, FALSE) THEN 1 ELSE 0 END)
         / NULLIF(SUM(CASE WHEN c.is_completed THEN 1 ELSE 0 END), 0),
         2
     ) AS compliance_pct,

@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ TABLE_PKS: dict[str, str] = {
 _SAFE_PART_RE = re.compile(r"[^A-Za-z0-9_-]")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+_MAX_SAFE_FLOAT_INT = 1 << 53
 
 
 def _safe_partition_key(raw: Any) -> str:
@@ -55,11 +57,13 @@ def _arrow_type_family(arrow_type: pa.DataType) -> str | None:
     if pa.types.is_timestamp(arrow_type):
         if arrow_type.tz is None:
             return "timestamp_naive"
-        if str(arrow_type.tz).upper() in ("UTC", "+00:00"):
+        if str(arrow_type.tz).upper() in ("UTC", "+00:00", "ETC/UTC", "Z"):
             return "timestamp_utc"
         return f"timestamp_tz:{arrow_type.tz}"
     if pa.types.is_date(arrow_type):
         return "date"
+    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type):
+        return "binary"
     if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
         return "string"
     return f"other:{arrow_type}"
@@ -70,16 +74,20 @@ def _py_val_family(val: Any) -> str | None:
         return None
     if isinstance(val, bool):
         return "bool"
+    if isinstance(val, Decimal):
+        return "decimal"
     if isinstance(val, int):
         if val < _INT64_MIN or val > _INT64_MAX:
             return "bigint_overflow"
-        return "number"
+        return "int"
     if isinstance(val, float):
-        return "number"
+        return "float"
     if isinstance(val, datetime):
         return "timestamp_utc"
     if isinstance(val, date):
         return "date"
+    if isinstance(val, (bytes, bytearray)):
+        return "binary"
     if isinstance(val, (list, dict)):
         return "complex"
     return "string"
@@ -92,6 +100,8 @@ def _stringify_value(val: Any) -> str | None:
         return _normalize_utc(val).isoformat()
     if isinstance(val, date):
         return val.isoformat()
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="replace")
     if isinstance(val, (list, dict)):
         return json.dumps(val, separators=(",", ":"), sort_keys=True, default=str)
     return str(val)
@@ -118,16 +128,29 @@ def rows_to_aligned_arrow_table(
     widen_to_string: set[str] = set()
     for col in col_names:
         fams: set[str] = set()
+        has_float = False
+        has_unsafe_int = False
         if col in existing_field_map:
-            ex_fam = _arrow_type_family(existing_field_map[col].type)
+            ex_type = existing_field_map[col].type
+            ex_fam = _arrow_type_family(ex_type)
             if ex_fam is not None:
                 fams.add(ex_fam)
+            if pa.types.is_floating(ex_type):
+                has_float = True
         for row in rows:
             val = row.get(col)
             vfam = _py_val_family(val)
             if vfam is not None:
-                fams.add(vfam)
-        if len(fams) > 1 or "complex" in fams or "bigint_overflow" in fams:
+                if vfam == "float":
+                    has_float = True
+                    fams.add("number")
+                elif vfam == "int":
+                    if isinstance(val, int) and abs(val) > _MAX_SAFE_FLOAT_INT:
+                        has_unsafe_int = True
+                    fams.add("number")
+                else:
+                    fams.add(vfam)
+        if len(fams) > 1 or "complex" in fams or "bigint_overflow" in fams or (has_float and has_unsafe_int):
             widen_to_string.add(col)
 
     normalized_rows: list[dict[str, Any]] = []
@@ -260,6 +283,21 @@ class ParquetDestination:
 
     def list_source_keys(self) -> list[str]:
         return list(self._load_state().keys())
+
+    def get_existing_issue_ids(self) -> set[str]:
+        ids: set[str] = set()
+        issues_dir = self.output_dir / "issues"
+        if not issues_dir.exists():
+            return ids
+        for part_file in issues_dir.rglob("part-00000.parquet"):
+            try:
+                tbl = pq.read_table(part_file, columns=["issue_id"])
+                for val in tbl["issue_id"].to_pylist():
+                    if val is not None and str(val) != "":
+                        ids.add(str(val))
+            except Exception:
+                continue
+        return ids
 
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
         state = self._load_state()
@@ -407,23 +445,28 @@ class ParquetDestination:
                 written = 0
                 batch_winning: dict[str, str] = {}
                 for rel, rows in by_target.items():
-                    written += self._write_or_stage(rel, "issue_id", rows)
+                    self._write_or_stage(rel, "issue_id", rows)
                     for r in rows:
                         iid = str(r.get("issue_id") or "")
                         if iid:
                             batch_winning[iid] = rel
+                            written += 1
                 if not self.deferred_compaction:
                     self._prune_moved_issues_from_other_partitions(batch_winning)
                 counts["issues"] = written
             else:
-                counts["issues"] = self._write_or_stage("issues/part-00000.parquet", "issue_id", batch.issues)
+                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                if valid_issues:
+                    self._write_or_stage("issues/part-00000.parquet", "issue_id", valid_issues)
+                counts["issues"] = len(valid_issues)
 
         for table_name, pk in TABLE_PKS.items():
             if table_name == "issues":
                 continue
-            rows = getattr(batch, table_name, [])
+            rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
             if rows:
-                counts[table_name] = self._write_or_stage(f"{table_name}/part-00000.parquet", pk, rows)
+                self._write_or_stage(f"{table_name}/part-00000.parquet", pk, rows)
+                counts[table_name] = len(rows)
 
         return counts
 
@@ -444,7 +487,7 @@ class ParquetDestination:
                         r for r in incoming_rows
                         if not r.get("issue_id") or winning_targets.get(str(r.get("issue_id"))) == rel_target
                     ]
-                    if not incoming_rows and existing_table is None:
+                    if not incoming_rows:
                         continue
                 merged = merge_arrow_tables(existing_table, incoming_rows, pk)
                 if merged is not None:

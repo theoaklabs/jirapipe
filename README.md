@@ -114,7 +114,7 @@ Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`
 2. **Audit Outbound Egress Live:** Pass `--log-http-hosts` to confirm every HTTP request goes strictly to your Jira Cloud host.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.2
+   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.3
    ```
 4. **Least-Privilege Jira Token:** Create a dedicated Jira user/bot with **Browse Projects** read-only access only (or pass `--scoped-token` / `--cloud-id`). Never use a Jira Admin token.
 
@@ -129,7 +129,7 @@ Every tier unlocks **all 6 normalized tables**, `is_initial_state` changelog rec
 | **Team** | `$119/mo` (`$1,190/yr`) | `250,000` issues (`3` sites) | All 5 destinations (adds BigQuery & Snowflake) |
 | **Scale** | `$249/mo` (`$2,490/yr`) | Unlimited issues & sites | All 5 destinations + priority async support |
 
-*Paid monthly plans include a **14-day free trial**. Annual keys last 370 days so DevOps teams rotate CI secrets once per year. Monthly keys emit a 7-day warning prior to expiry. Start a trial or grab a key at [theoaklabs.com/jirapipe#pricing](https://www.theoaklabs.com/jirapipe#pricing). Manage or cancel anytime via the [Stripe Customer Portal](https://billing.stripe.com/p/login/6oU3cpg0Sag2aIh5q82wU00).*
+*Paid monthly plans include a **14-day free trial** (19-day trial key, then 35-day keys on monthly renewal). Annual keys last 370 days so DevOps teams rotate CI secrets once per year. Keys emit a 7-day warning prior to expiry. Start a trial or grab a key at [theoaklabs.com/jirapipe#pricing](https://www.theoaklabs.com/jirapipe#pricing). Manage or cancel anytime via the [Stripe Customer Portal](https://billing.stripe.com/p/login/6oU3cpg0Sag2aIh5q82wU00).*
 
 ## What JiraPipe Doesn't Do (Honest Scope)
 

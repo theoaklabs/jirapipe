@@ -116,10 +116,15 @@ def _extract_host(site_url: str | None) -> str:
     raw = site_url.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
         return ""
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    has_scheme = "://" in raw
+    parsed = urlparse(raw if has_scheme else f"https://{raw}")
+    if has_scheme and parsed.scheme.lower() != "https":
+        return ""
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return ""
     if parsed.query or parsed.fragment or parsed.params:
+        return ""
+    if parsed.path not in ("", "/"):
         return ""
     try:
         port = parsed.port
@@ -127,7 +132,15 @@ def _extract_host(site_url: str | None) -> str:
         return ""
     if port not in (None, 443):
         return ""
-    return (parsed.hostname or "").rstrip(".").lower()
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        return ""
+    if ":" not in host:
+        try:
+            host = host.encode("idna").decode("ascii").rstrip(".").lower()
+        except UnicodeError:
+            return ""
+    return host
 
 
 def verify_license_key(
@@ -247,7 +260,11 @@ def verify_license_key(
     licensed_sites = tuple(sites_list)
     licensed_site = licensed_sites[0] if licensed_sites else None
 
-    if licensed_sites and site_url is not None and str(site_url).strip():
+    if licensed_sites and site_url is not None:
+        if not isinstance(site_url, str) or not site_url.strip():
+            raise LicenseError(
+                f"License key is scoped to site(s) {', '.join(licensed_sites)}; a valid site_url is required."
+            )
         actual_host = _extract_host(site_url)
         if not actual_host or actual_host not in licensed_sites:
             raise LicenseError(

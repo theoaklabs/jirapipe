@@ -206,11 +206,12 @@ def test_postgres_schema_validation_dedup_drift_metadata_and_rollback(monkeypatc
     many = [val for op, val in executed if op == "executemany" and "issues" in val[0]][-1][1]
     assert len(many) == 1
 
-    # Rollback invoked on error
+    # Rollback invoked on error (prior read-only SELECTs also end tx cleanly with rollback)
+    before_rb = rollbacks["n"]
     should_fail_upsert["flag"] = True
     with pytest.raises(RuntimeError, match="boom"):
         dest.write_batch(SyncBatch(issues=[{"issue_id": "2", "issue_key": "ENG-2", "project_key": "ENG"}]))
-    assert rollbacks["n"] == 1
+    assert rollbacks["n"] == before_rb + 1
 
 
 def test_bigquery_strict_regex_state_metadata_serialization_and_staging_expiry():

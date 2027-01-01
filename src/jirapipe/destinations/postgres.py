@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ _EXPECTED_PG_TYPE_FAMILIES: dict[str, frozenset[str]] = {
 NARROWER_PG_TYPES = {
     "DOUBLE PRECISION",
     "REAL",
+    "SMALLINT",
     "INTEGER",
     "BIGINT",
     "NUMERIC",
@@ -254,54 +256,73 @@ class PostgresDestination:
             raise
 
     def list_source_keys(self) -> list[str]:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("SELECT source_key FROM {}._jirapipe_state").format(
-                    sql.Identifier(self.schema)
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL("SELECT source_key FROM {}._jirapipe_state").format(
+                        sql.Identifier(self.schema)
+                    )
                 )
-            )
-            return [str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None]
+                return [str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None]
+        finally:
+            self._safe_rollback()
+
+    def get_existing_issue_ids(self) -> set[str]:
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL("SELECT issue_id FROM {}.issues").format(sql.Identifier(self.schema))
+                )
+                return {str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None and str(r[0]) != ""}
+        finally:
+            self._safe_rollback()
 
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    """
-                    SELECT watermark_utc, updated_at, last_run_issues, tier, is_partial, since_days, site_host
-                    FROM {}._jirapipe_state
-                    WHERE source_key = %s
-                    """
-                ).format(sql.Identifier(self.schema)),
-                (source_key,),
-            )
-            row = cur.fetchone()
-            if not row:
-                return None
-            wm = row[0]
-            upd = row[1]
-            return {
-                "watermark_utc": _normalize_utc(wm).isoformat() if isinstance(wm, datetime) else wm,
-                "updated_at": _normalize_utc(upd).isoformat() if isinstance(upd, datetime) else upd,
-                "last_run_issues": row[2],
-                "tier": row[3],
-                "is_partial": bool(row[4]) if row[4] is not None else False,
-                "since_days": row[5],
-                "site_host": row[6],
-            }
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        """
+                        SELECT watermark_utc, updated_at, last_run_issues, tier, is_partial, since_days, site_host
+                        FROM {}._jirapipe_state
+                        WHERE source_key = %s
+                        """
+                    ).format(sql.Identifier(self.schema)),
+                    (source_key,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                wm = row[0]
+                upd = row[1]
+                return {
+                    "watermark_utc": _normalize_utc(wm).isoformat() if isinstance(wm, datetime) else wm,
+                    "updated_at": _normalize_utc(upd).isoformat() if isinstance(upd, datetime) else upd,
+                    "last_run_issues": row[2],
+                    "tier": row[3],
+                    "is_partial": bool(row[4]) if row[4] is not None else False,
+                    "since_days": row[5],
+                    "site_host": row[6],
+                }
+        finally:
+            self._safe_rollback()
 
     def get_watermark(self, source_key: str) -> datetime | None:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("SELECT watermark_utc FROM {}._jirapipe_state WHERE source_key = %s").format(
-                    sql.Identifier(self.schema)
-                ),
-                (source_key,),
-            )
-            row = cur.fetchone()
-            if not row or row[0] is None:
-                return None
-            dt = row[0]
-            return _normalize_utc(dt)
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL("SELECT watermark_utc FROM {}._jirapipe_state WHERE source_key = %s").format(
+                        sql.Identifier(self.schema)
+                    ),
+                    (source_key,),
+                )
+                row = cur.fetchone()
+                if not row or row[0] is None:
+                    return None
+                dt = row[0]
+                return _normalize_utc(dt)
+        finally:
+            self._safe_rollback()
 
     def save_watermark(
         self,
@@ -352,24 +373,45 @@ class PostgresDestination:
             self._safe_rollback()
             raise
 
-    def get_existing_columns(self, table_name: str) -> dict[str, str]:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT column_name, data_type
-                FROM information_schema.columns
-                WHERE table_schema = %s AND table_name = %s
-                """,
-                (self.schema, table_name),
-            )
-            return {str(name): str(dtype).upper() for name, dtype in cur.fetchall()}
+    def get_existing_columns(
+        self,
+        table_name: str,
+        *,
+        rollback_after: bool | None = None,
+    ) -> dict[str, str]:
+        do_rollback = (
+            (not getattr(self, "_in_write_tx", False))
+            if rollback_after is None
+            else rollback_after
+        )
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = %s AND table_name = %s
+                    """,
+                    (self.schema, table_name),
+                )
+                return {str(name): str(dtype).upper() for name, dtype in cur.fetchall()}
+        finally:
+            if do_rollback:
+                self._safe_rollback()
 
-    def evolve_customfield_columns(self, customfield_types: dict[str, str]) -> list[str]:
+    def evolve_customfield_columns(
+        self,
+        customfield_types: dict[str, str],
+        *,
+        commit: bool = True,
+    ) -> list[str]:
         if not customfield_types:
             return []
-        existing = self.get_existing_columns("issues")
-        added: list[str] = []
+        prev_tx = getattr(self, "_in_write_tx", False)
+        self._in_write_tx = True
         try:
+            existing = self.get_existing_columns("issues")
+            added: list[str] = []
             with self._conn.cursor() as cur:
                 for col_name, sql_type in sorted(customfield_types.items()):
                     if not CUSTOMFIELD_COL_RE.match(col_name):
@@ -388,7 +430,18 @@ class PostgresDestination:
                     else:
                         ex_type = existing[col_name]
                         expected_family = _EXPECTED_PG_TYPE_FAMILIES.get(sql_type, _TEXT_PG_TYPES)
-                        if ex_type not in _TEXT_PG_TYPES and ex_type in NARROWER_PG_TYPES and ex_type not in expected_family:
+                        if sql_type == "DOUBLE PRECISION" and ex_type in {"SMALLINT", "INTEGER", "BIGINT"}:
+                            cur.execute(
+                                sql.SQL(
+                                    "ALTER TABLE {}.issues ALTER COLUMN {} TYPE DOUBLE PRECISION USING {}::DOUBLE PRECISION"
+                                ).format(
+                                    sql.Identifier(self.schema),
+                                    sql.Identifier(col_name),
+                                    sql.Identifier(col_name),
+                                )
+                            )
+                            added.append(col_name)
+                        elif ex_type not in _TEXT_PG_TYPES and ex_type in NARROWER_PG_TYPES and ex_type not in expected_family:
                             cur.execute(
                                 sql.SQL("ALTER TABLE {}.issues ALTER COLUMN {} TYPE TEXT USING {}::TEXT").format(
                                     sql.Identifier(self.schema),
@@ -397,12 +450,14 @@ class PostgresDestination:
                                 )
                             )
                             added.append(col_name)
-            if added:
+            if added and commit:
                 self._conn.commit()
+            return added
         except Exception:
             self._safe_rollback()
             raise
-        return added
+        finally:
+            self._in_write_tx = prev_tx
 
     def _upsert_rows(
         self,
@@ -453,6 +508,8 @@ class PostgresDestination:
                         val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else aware
                     elif isinstance(val, float) and not math.isfinite(val):
                         val = None
+                    elif pg_type in _TEXT_PG_TYPES and isinstance(val, (dict, list)):
+                        val = json.dumps(val, separators=(",", ":"), sort_keys=True, default=str)
                     elif pg_type in _TEXT_PG_TYPES and not isinstance(val, str):
                         val = str(val)
                 tup.append(val)
@@ -464,8 +521,11 @@ class PostgresDestination:
 
     def write_batch(self, batch: SyncBatch) -> dict[str, int]:
         counts: dict[str, int] = {}
+        prev_tx = getattr(self, "_in_write_tx", False)
+        self._in_write_tx = True
         try:
-            self.evolve_customfield_columns(batch.customfield_types)
+            # Keep DDL and DML in the same transaction so rollback undoes both on error.
+            self.evolve_customfield_columns(batch.customfield_types, commit=False)
             existing_issue_cols = self.get_existing_columns("issues")
 
             if batch.issues:
@@ -495,4 +555,6 @@ class PostgresDestination:
         except Exception:
             self._safe_rollback()
             raise
+        finally:
+            self._in_write_tx = prev_tx
         return counts

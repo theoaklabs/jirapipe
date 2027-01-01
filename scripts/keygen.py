@@ -29,16 +29,26 @@ def _normalize_site_host(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         raise ValueError(f"Invalid site hostname '{raw}'.")
-    parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+    has_scheme = "://" in cleaned
+    parsed = urlparse(cleaned if has_scheme else f"https://{cleaned}")
+    if has_scheme and parsed.scheme.lower() != "https":
+        raise ValueError(f"Site hostname must use https:// scheme: '{raw}'.")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError(f"Site hostname must not include userinfo: '{raw}'.")
     if parsed.query or parsed.fragment or parsed.params:
         raise ValueError(f"Site hostname must not include query or fragment: '{raw}'.")
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"Site hostname must not include a path: '{raw}'.")
     if parsed.port not in (None, 443):
         raise ValueError(f"Site hostname must not include non-443 port: '{raw}'.")
     host = (parsed.hostname or "").rstrip(".").lower()
     if not host:
         raise ValueError(f"Invalid site hostname '{raw}'.")
+    if ":" not in host:
+        try:
+            host = host.encode("idna").decode("ascii").rstrip(".").lower()
+        except UnicodeError as exc:
+            raise ValueError(f"Invalid IDNA site hostname '{raw}'.") from exc
     return host
 
 
@@ -51,15 +61,27 @@ def init_keys(private_out: Path) -> str:
         encryption_algorithm=serialization.NoEncryption(),
     )
     private_out.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(private_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_path = private_out.parent / f".{private_out.name}.{os.getpid()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(private_pem)
+        fh = os.fdopen(fd, "wb")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    try:
+        with fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
+            fh.write(private_pem)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, private_out)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
         raise
 
     pub_raw = private_key.public_key().public_bytes(

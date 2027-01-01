@@ -15,7 +15,9 @@ _STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 CORE_TRACKED_FIELDS = ("status", "priority", "assignee", "issuetype")
 _FREE_TEXT_HISTORY_FIELDS = frozenset({"description", "summary", "comment", "environment"})
 _PII_HISTORY_FIELDS = frozenset({"assignee", "reporter", "creator"})
+_NESTED_PII_KEYS = frozenset({"accountid", "emailaddress", "displayname", "name", "key", "author", "approver"})
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
+_MAX_SAFE_INT_DIGITS = 100
 
 
 def _strip_nul(val: Any) -> Any:
@@ -33,7 +35,7 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         if isinstance(val, float) and not math.isfinite(val):
             return default
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -62,6 +64,24 @@ def _hash_pii(val: str | None, salt: str) -> str | None:
     return f"pii_{digest}"
 
 
+def _redact_nested_pii(val: Any, salt: str) -> Any:
+    """Recursively hash user-identifying fields inside nested customfield dicts/lists."""
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            low_k = str(k).lower()
+            if low_k in _NESTED_PII_KEYS and isinstance(v, str) and v:
+                out[k] = _hash_pii(v.replace("\x00", ""), salt)
+            elif low_k in ("approver", "author", "user") and isinstance(v, dict):
+                out[k] = _redact_nested_pii(v, salt)
+            else:
+                out[k] = _redact_nested_pii(v, salt)
+        return out
+    if isinstance(val, list):
+        return [_redact_nested_pii(item, salt) for item in val]
+    return val
+
+
 def _require_pii_salt(hash_user_pii: bool, pii_salt: str | None) -> str | None:
     if hash_user_pii:
         if not (pii_salt and pii_salt.strip()):
@@ -77,25 +97,34 @@ def _canonical_core_field(field_id: str) -> str:
     return low
 
 
-def _classify_custom_fields(fields_meta: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
-    """Return (free_text_custom_fids, user_custom_fids) derived from /rest/api/3/field metadata."""
+def _classify_custom_fields(
+    fields_meta: list[dict[str, Any]],
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Return (free_text_fids, user_fids, free_text_names, user_names) from /rest/api/3/field metadata."""
     free_text_fids: set[str] = set()
     user_fids: set[str] = set()
+    free_text_names: set[str] = set()
+    user_names: set[str] = set()
     for meta in fields_meta:
         if not isinstance(meta, dict):
             continue
         fid = str(meta.get("id") or "")
         if not CUSTOMFIELD_COL_RE.match(fid):
             continue
+        name_low = str(meta.get("name") or "").strip().lower()
         schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
         stype = str(schema.get("type") or "").strip().lower()
         items = str(schema.get("items") or "").strip().lower()
         scustom = str(schema.get("custom") or "").strip().lower()
-        if "textarea" in scustom or "textfield" in scustom:
+        if any(tok in scustom for tok in ("textarea", "textfield", "readonlyfield", "richtext", "comment")):
             free_text_fids.add(fid.lower())
+            if name_low:
+                free_text_names.add(name_low)
         if stype == "user" or (stype == "array" and items == "user"):
             user_fids.add(fid.lower())
-    return free_text_fids, user_fids
+            if name_low:
+                user_names.add(name_low)
+    return free_text_fids, user_fids, free_text_names, user_names
 
 
 def select_promoted_custom_fields(
@@ -169,10 +198,7 @@ def extract_adf_text(
                 mention_txt = attrs.get("text")
                 if mention_txt:
                     cleaned = str(mention_txt).replace("\x00", "")
-                    if pii_salt:
-                        parts.append(str(_hash_pii(cleaned, pii_salt)))
-                    else:
-                        parts.append(cleaned)
+                    parts.append(str(_hash_pii(cleaned, pii_salt)) if pii_salt else cleaned)
             elif ntype == "inlineCard":
                 card_url = attrs.get("url")
                 if card_url:
@@ -194,8 +220,10 @@ def extract_adf_text(
                         parts.append(dt.date().isoformat())
                     except (TypeError, ValueError, OSError, OverflowError):
                         parts.append(str(ts).replace("\x00", ""))
-            for child in cur.get("content") or []:
-                walk(child, depth + 1)
+            raw_content = cur.get("content")
+            if isinstance(raw_content, list):
+                for child in raw_content:
+                    walk(child, depth + 1)
             if ntype in {"paragraph", "heading", "listItem"}:
                 parts.append("\n")
         elif isinstance(cur, list):
@@ -279,12 +307,13 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
         for key in ("value", "name", "displayName", "key", "id"):
             if key in value and value[key] is not None and not isinstance(value[key], (dict, list)):
                 cleaned = _strip_nul(str(value[key]))
-                if is_user_field and pii_salt and key in ("displayName", "name", "id") and cleaned:
+                if is_user_field and pii_salt and cleaned:
                     return _hash_pii(str(cleaned), pii_salt)
                 return cleaned
         if is_user_field and pii_salt and value.get("accountId"):
             return _hash_pii(str(value["accountId"]).replace("\x00", ""), pii_salt)
-        return _safe_json_dumps(value, separators=(",", ":"), sort_keys=True)
+        out_val = _redact_nested_pii(value, pii_salt) if pii_salt else value
+        return _safe_json_dumps(out_val, separators=(",", ":"), sort_keys=True)
     if isinstance(value, list):
         if not value:
             return None
@@ -325,7 +354,7 @@ def _current_core_field_pair(fields: dict[str, Any], field_id: str) -> tuple[str
 
 
 def _format_history_id_part(raw_hist_id: str) -> str:
-    if raw_hist_id.isascii() and raw_hist_id.isdigit():
+    if raw_hist_id.isascii() and raw_hist_id.isdigit() and len(raw_hist_id) <= _MAX_SAFE_INT_DIGITS:
         return f"{int(raw_hist_id):012d}"
     return raw_hist_id
 
@@ -342,8 +371,8 @@ def reconstruct_field_history(
 ) -> list[dict[str, Any]]:
     """Emit full field-history rows including synthesized initial `issue_created` state."""
     active_salt = _require_pii_salt(hash_user_pii, pii_salt)
-    issue_id = _strip_nul(str(issue.get("id") or ""))
-    issue_key = _strip_nul(str(issue.get("key") or ""))
+    issue_id = _strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))
+    issue_key = _strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))
     stable_ref = issue_id or issue_key
     fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
     created_at = parse_jira_timestamp(fields.get("created")) or synced_at
@@ -361,37 +390,47 @@ def reconstruct_field_history(
     all_free_text = _FREE_TEXT_HISTORY_FIELDS | ({f.lower() for f in free_text_fields} if free_text_fields else set())
     all_pii_fields = _PII_HISTORY_FIELDS | ({f.lower() for f in user_fields} if user_fields else set())
 
-    # Deduplicate histories by non-empty id (keeping latest) and filter non-dict entries.
+    # Deduplicate histories by CANONICAL formatted ID so "1" and "01" collapse cleanly and id=0 is kept.
     dict_histories = [h for h in (histories or []) if isinstance(h, dict)]
-    deduped_by_id: dict[str, dict[str, Any]] = {}
+    deduped_by_canon: dict[str, dict[str, Any]] = {}
     anon_histories: list[dict[str, Any]] = []
     for hist in dict_histories:
-        raw_id = _strip_nul(str(hist.get("id") or ""))
+        raw_id_obj = hist.get("id")
+        raw_id = _strip_nul(str(raw_id_obj)).strip() if raw_id_obj is not None else ""
         if raw_id:
-            deduped_by_id[raw_id] = hist
+            canon_id = _format_history_id_part(raw_id)
+            deduped_by_canon[canon_id] = hist
         else:
             anon_histories.append(hist)
-    unique_histories = list(deduped_by_id.values()) + anon_histories
 
-    def sort_key(h: dict[str, Any]) -> tuple[datetime, int, str]:
+    real_formatted_ids = set(deduped_by_canon.keys())
+
+    def sort_key(pair: tuple[str | None, dict[str, Any]]) -> tuple[datetime, int, str]:
+        canon_id, h = pair
         dt = parse_jira_timestamp(h.get("created")) or created_at
-        raw_id = _strip_nul(str(h.get("id") or ""))
-        hid = int(raw_id) if (raw_id.isascii() and raw_id.isdigit()) else 0
-        return (dt, hid, raw_id)
+        cid = canon_id or ""
+        hid = int(cid) if (cid.isascii() and cid.isdigit() and len(cid) <= _MAX_SAFE_INT_DIGITS) else 0
+        return (dt, hid, cid)
 
-    sorted_histories = sorted(unique_histories, key=sort_key)
-    earliest_by_field: dict[str, dict[str, Any]] = {}
-    seen_canonical_fields: set[str] = set()
+    tagged_histories: list[tuple[str | None, dict[str, Any]]] = [
+        (cid, h) for cid, h in deduped_by_canon.items()
+    ] + [(None, h) for h in anon_histories]
+    sorted_histories = sorted(tagged_histories, key=sort_key)
+
+    earliest_by_canon: dict[str, dict[str, Any]] = {}
     events: list[dict[str, Any]] = []
     anon_seq = 0
 
-    for hist in sorted_histories:
-        raw_hist_id = _strip_nul(str(hist.get("id") or ""))
-        if raw_hist_id:
-            hist_part = _format_history_id_part(raw_hist_id)
+    for canon_id, hist in sorted_histories:
+        if canon_id is not None:
+            hist_part = canon_id
         else:
-            anon_seq += 1
-            hist_part = f"anon_{anon_seq:06d}"
+            while True:
+                anon_seq += 1
+                cand = f"__anon_{anon_seq:06d}"
+                if cand not in real_formatted_ids:
+                    hist_part = cand
+                    break
 
         changed_at = parse_jira_timestamp(hist.get("created")) or created_at
         author = hist.get("author") if isinstance(hist.get("author"), dict) else {}
@@ -414,21 +453,22 @@ def reconstruct_field_history(
             to_str = _strip_nul(str(item.get("toString"))) if item.get("toString") is not None else None
 
             canon_fid = _canonical_core_field(field_id)
-            seen_canonical_fields.add(canon_fid)
-            if field_id not in earliest_by_field:
-                earliest_by_field[field_id] = {
+            if canon_fid not in earliest_by_canon:
+                earliest_by_canon[canon_fid] = {
+                    "field_id": field_id,
                     "field_name": field_name,
                     "from_value": from_val,
                     "from_string": from_str,
                 }
 
             lower_fid = field_id.lower()
-            if exclude_free_text and lower_fid in all_free_text:
+            lower_fname = field_name.lower()
+            if exclude_free_text and (lower_fid in all_free_text or lower_fname in all_free_text):
                 from_val = None
                 from_str = None
                 to_val = None
                 to_str = None
-            elif active_salt and lower_fid in all_pii_fields:
+            elif active_salt and (lower_fid in all_pii_fields or lower_fname in all_pii_fields):
                 if from_val is not None:
                     from_val = _hash_pii(from_val, active_salt)
                 if from_str is not None:
@@ -458,30 +498,33 @@ def reconstruct_field_history(
             )
 
     synthesized: list[dict[str, Any]] = []
-    # 1. Reconstruct initial values for every field touched in changelog.
-    for field_id, first in earliest_by_field.items():
+    # 1. Reconstruct initial values for every canonical field touched in changelog.
+    for canon_fid, first in earliest_by_canon.items():
+        field_id = first["field_id"]
+        field_name = first["field_name"]
         from_val = first["from_value"]
         from_str = first["from_string"]
         if (from_val is None or from_val == "") and (from_str is None or from_str == ""):
             continue
         lower_fid = field_id.lower()
+        lower_fname = field_name.lower()
         to_val_out = from_val
         to_str_out = from_str
-        if exclude_free_text and lower_fid in all_free_text:
+        if exclude_free_text and (lower_fid in all_free_text or lower_fname in all_free_text):
             to_val_out = None
             to_str_out = None
-        elif active_salt and lower_fid in all_pii_fields:
+        elif active_salt and (lower_fid in all_pii_fields or lower_fname in all_pii_fields):
             if to_val_out is not None:
                 to_val_out = _hash_pii(to_val_out, active_salt)
             if to_str_out is not None:
                 to_str_out = _hash_pii(to_str_out, active_salt)
         synthesized.append(
             {
-                "history_id": f"{stable_ref}:created:{field_id}",
+                "history_id": f"{stable_ref}:created:{canon_fid}",
                 "issue_id": issue_id,
                 "issue_key": issue_key,
                 "field_id": field_id,
-                "field_name": first["field_name"],
+                "field_name": field_name,
                 "from_value": None,
                 "from_string": None,
                 "to_value": to_val_out,
@@ -496,7 +539,7 @@ def reconstruct_field_history(
 
     # 2. For core tracked fields never changed after creation, snapshot current value as initial state.
     for core_field in CORE_TRACKED_FIELDS:
-        if core_field in seen_canonical_fields:
+        if core_field in earliest_by_canon:
             continue
         cur_val, cur_str = _current_core_field_pair(fields, core_field)
         cur_val = _strip_nul(str(cur_val)) if cur_val is not None else None
@@ -561,7 +604,9 @@ def transform_issue_batch(
     clean_meta = [m for m in (fields_meta or []) if isinstance(m, dict)]
     sprint_field_id = find_sprint_field_id(clean_meta)
     meta_by_id = {str(m.get("id")): m for m in clean_meta if m.get("id")}
-    free_text_custom_fids, user_custom_fids = _classify_custom_fields(clean_meta)
+    ft_fids, u_fids, ft_names, u_names = _classify_custom_fields(clean_meta)
+    all_ft_hist = ft_fids | ft_names
+    all_u_hist = u_fids | u_names
 
     if not include_customfield_ddl:
         allowed_ddl_fields: set[str] = set()
@@ -597,8 +642,8 @@ def transform_issue_batch(
         worklogs = entry.get("worklogs") or []
         slas = entry.get("slas") or []
 
-        issue_id = _strip_nul(str(issue.get("id") or ""))
-        issue_key = _strip_nul(str(issue.get("key") or ""))
+        issue_id = _strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))
+        issue_key = _strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))
         stable_ref = issue_id or issue_key
         fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
 
@@ -652,11 +697,11 @@ def transform_issue_batch(
                 continue
             low_fid = fid.lower()
             if exclude_free_text and (
-                low_fid in free_text_custom_fids
+                low_fid in ft_fids
                 or (isinstance(raw_val, dict) and raw_val.get("type") == "doc")
             ):
                 continue
-            is_user_cf = low_fid in user_custom_fids
+            is_user_cf = low_fid in u_fids
             norm_val = normalize_customfield_value(
                 raw_val,
                 pii_salt=active_salt,
@@ -784,15 +829,15 @@ def transform_issue_batch(
                     exclude_free_text=exclude_free_text,
                     hash_user_pii=hash_user_pii,
                     pii_salt=active_salt,
-                    free_text_fields=free_text_custom_fids,
-                    user_fields=user_custom_fids,
+                    free_text_fields=all_ft_hist,
+                    user_fields=all_u_hist,
                 )
             )
 
         for wl in worklogs:
             if not isinstance(wl, dict):
                 continue
-            wl_id = _strip_nul(str(wl.get("id") or ""))
+            wl_id = _strip_nul(str(wl.get("id") if wl.get("id") is not None else ""))
             if not wl_id:
                 continue
             wl_author = wl.get("author") if isinstance(wl.get("author"), dict) else {}
@@ -823,10 +868,10 @@ def transform_issue_batch(
             )
 
         if include_jsm_slas:
-            for sla in slas:
+            for sla_idx, sla in enumerate(slas):
                 if not isinstance(sla, dict):
                     continue
-                sla_id = _strip_nul(str(sla.get("id") or sla.get("name") or ""))
+                sla_id = _strip_nul(str(sla.get("id") or sla.get("name") or f"sla_{sla_idx}"))
                 sla_name = _strip_nul(str(sla.get("name") or sla_id))
                 ongoing = sla.get("ongoingCycle")
                 raw_completed = sla.get("completedCycles")
@@ -858,7 +903,6 @@ def transform_issue_batch(
                         }
                     )
 
-    # Ensure any customfield_* that fell back to TEXT mid-batch is coerced uniformly across earlier rows.
     text_customfields = [fid for fid, t in batch.customfield_types.items() if t == "TEXT"]
     if text_customfields:
         for row in batch.issues:

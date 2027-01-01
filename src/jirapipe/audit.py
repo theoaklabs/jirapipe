@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from jirapipe.jira_client import JiraClient
 from jirapipe.pipeline import validate_project_keys
-from jirapipe.transform import parse_jira_timestamp
+from jirapipe.transform import _format_history_id_part, _safe_int, parse_jira_timestamp
 
 
 @dataclass
@@ -106,9 +106,16 @@ def run_audit(
         issues_count += 1
         issue_ref = str(issue.get("id") or issue.get("key") or "")
         histories = client.get_full_changelog(issue_ref, issue.get("changelog"))
+        seen_hist_ids: set[str] = set()
         for hist in histories:
             if not isinstance(hist, dict):
                 continue
+            raw_hid = hist.get("id")
+            if raw_hid is not None and str(raw_hid).strip():
+                canon_hid = _format_history_id_part(str(raw_hid).strip())
+                if canon_hid in seen_hist_ids:
+                    continue
+                seen_hist_ids.add(canon_hid)
             hist_ts = parse_jira_timestamp(hist.get("created"))
             if hist_ts is not None and hist_ts < cutoff_utc:
                 continue
@@ -122,10 +129,7 @@ def run_audit(
         if isinstance(wl_obj, dict):
             raw_wls = wl_obj.get("worklogs")
             inline_wls = [w for w in raw_wls if isinstance(w, dict)] if isinstance(raw_wls, list) else []
-            try:
-                wl_total = int(wl_obj.get("total") or 0)
-            except (TypeError, ValueError):
-                wl_total = len(inline_wls)
+            wl_total = _safe_int(wl_obj.get("total"), len(inline_wls)) or 0
             wls = (
                 client.get_full_worklogs(issue_ref, wl_obj)
                 if wl_total > len(inline_wls)

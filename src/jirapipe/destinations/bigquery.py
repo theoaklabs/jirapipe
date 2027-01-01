@@ -5,8 +5,10 @@ from __future__ import annotations
 import inspect
 import math
 import re
+import sys
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from google.cloud import bigquery
@@ -163,9 +165,13 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
 
 
 def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaField]) -> dict[str, Any]:
+    lower_row = {str(k).lower(): v for k, v in row.items()}
     out: dict[str, Any] = {}
     for sf in schema_fields:
-        val = row.get(sf.name)
+        if sf.name in row:
+            val = row[sf.name]
+        else:
+            val = lower_row.get(sf.name.lower())
         if val is None:
             out[sf.name] = None
             continue
@@ -183,7 +189,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 out[sf.name] = parsed_ts.isoformat() if parsed_ts is not None else None
         elif ftype == "DATE":
             if isinstance(val, datetime):
-                out[sf.name] = val.date().isoformat()
+                out[sf.name] = _normalize_utc(val).date().isoformat()
             elif isinstance(val, date):
                 out[sf.name] = val.isoformat()
             else:
@@ -196,7 +202,16 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                         out[sf.name] = None
                 else:
                     out[sf.name] = None
-        elif ftype in {"FLOAT64", "FLOAT", "NUMERIC", "BIGNUMERIC"}:
+        elif ftype in {"NUMERIC", "BIGNUMERIC"}:
+            if isinstance(val, bool):
+                out[sf.name] = None
+            else:
+                try:
+                    d = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+                    out[sf.name] = str(d) if d.is_finite() else None
+                except (InvalidOperation, ValueError):
+                    out[sf.name] = None
+        elif ftype in {"FLOAT64", "FLOAT"}:
             if isinstance(val, bool):
                 out[sf.name] = None
             else:
@@ -208,6 +223,8 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         elif ftype in {"INT64", "INTEGER"}:
             if isinstance(val, bool):
                 out[sf.name] = None
+            elif isinstance(val, float):
+                out[sf.name] = int(val) if (math.isfinite(val) and val.is_integer()) else None
             else:
                 try:
                     out[sf.name] = int(val)
@@ -343,6 +360,11 @@ class BigQueryDestination:
         rows = list(self._query(sql).result())
         return [str(r["source_key"]) for r in rows if r.get("source_key") is not None]
 
+    def get_existing_issue_ids(self) -> set[str]:
+        sql = f'SELECT issue_id FROM `{self._table_id("issues")}`'
+        rows = list(self._query(sql).result())
+        return {str(r["issue_id"]) for r in rows if r.get("issue_id") is not None and str(r["issue_id"]) != ""}
+
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
         sql = f"""
             SELECT watermark_utc, updated_at, last_run_issues, tier, is_partial, since_days, site_host
@@ -424,8 +446,12 @@ class BigQueryDestination:
         if not rows:
             return 0
         deduped_by_pk: dict[str, dict[str, Any]] = {}
+        pk_low = pk.lower()
         for row in rows:
-            key = row.get(pk)
+            if pk in row:
+                key = row[pk]
+            else:
+                key = next((v for k, v in row.items() if str(k).lower() == pk_low), None)
             if key is None or key == "":
                 continue
             deduped_by_pk[str(key)] = row
@@ -462,8 +488,11 @@ class BigQueryDestination:
         finally:
             try:
                 self.client.delete_table(staging_id, not_found_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(
+                    f"[JiraPipe] WARNING: Failed to drop BigQuery staging table '{staging_id}': {exc}",
+                    file=sys.stderr,
+                )
         return len(deduped_rows)
 
     def write_batch(self, batch: SyncBatch) -> dict[str, int]:
@@ -507,6 +536,7 @@ class BigQueryDestination:
     def finalize(self) -> None:
         """Execute a single batched staging load and MERGE per entity table."""
         if not self._pending_rows:
+            self._pending_customfield_types.clear()
             return
         try:
             issues_schema = self.evolve_customfield_columns(self._pending_customfield_types)
