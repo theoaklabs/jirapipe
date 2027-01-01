@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
-from datetime import datetime, timezone
+import uuid
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +13,8 @@ from cryptography.hazmat.primitives import serialization
 
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, parse_jira_timestamp
 
-SF_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+SF_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_$]{0,254}\Z")
+_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 
 SQL_TO_SF_TYPE: dict[str, str] = {
     "TEXT": "VARCHAR",
@@ -155,15 +158,64 @@ def load_snowflake_private_key_der(
 
 
 def _validate_ident(name: str, label: str) -> str:
-    if not SF_IDENT_RE.match(name):
+    if not isinstance(name, str) or not SF_IDENT_RE.match(name):
         raise ValueError(f"Invalid Snowflake {label} identifier '{name}'.")
     return name
 
 
-def _serialize_sf_val(val: Any) -> Any:
+def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
+    if val is None:
+        return None
+    norm_type = (dtype or "VARCHAR").strip().upper()
+    if norm_type in {"DOUBLE", "FLOAT", "NUMBER"}:
+        if isinstance(val, bool):
+            return None
+        try:
+            fval = float(val)
+            return fval if math.isfinite(fval) else None
+        except (TypeError, ValueError):
+            return None
+    if norm_type in {"BIGINT", "INT", "INTEGER"}:
+        if isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+    if norm_type == "BOOLEAN":
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "1", "yes"}:
+                return True
+            if low in {"false", "0", "no"}:
+                return False
+            return None
+        return bool(val)
+    if norm_type == "DATE":
+        if isinstance(val, datetime):
+            return val.date().isoformat()
+        if isinstance(val, date):
+            return val.isoformat()
+        cand = str(val).strip()
+        if _STRICT_DATE_RE.match(cand):
+            try:
+                date.fromisoformat(cand)
+                return cand
+            except ValueError:
+                return None
+        return None
+    if norm_type.startswith("TIMESTAMP"):
+        if isinstance(val, datetime):
+            aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+            return aware.isoformat()
+        parsed_ts = parse_jira_timestamp(str(val))
+        return parsed_ts.isoformat() if parsed_ts is not None else None
     if isinstance(val, datetime):
-        return val.astimezone(timezone.utc).isoformat()
-    return val
+        aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+        return aware.isoformat()
+    return val if isinstance(val, str) else str(val)
 
 
 class SnowflakeDestination:
@@ -200,11 +252,15 @@ class SnowflakeDestination:
         if conn is not None:
             self.conn = conn
         else:
+            if not (account and account.strip()):
+                raise ValueError("Snowflake account must not be empty.")
+            if not (user and user.strip()):
+                raise ValueError("Snowflake user must not be empty.")
             import snowflake.connector  # lazy import so base image remains lean if Snowflake unused
 
             connect_kwargs: dict[str, Any] = {
-                "account": account,
-                "user": user,
+                "account": account.strip(),
+                "user": user.strip(),
                 "database": self.database,
                 "schema": self.schema,
             }
@@ -256,17 +312,30 @@ class SnowflakeDestination:
                     "source_key" VARCHAR PRIMARY KEY,
                     "watermark_utc" TIMESTAMP_TZ NOT NULL,
                     "updated_at" TIMESTAMP_TZ NOT NULL,
-                    "last_run_issues" BIGINT NOT NULL
+                    "last_run_issues" BIGINT NOT NULL,
+                    "tier" VARCHAR,
+                    "is_partial" BOOLEAN,
+                    "since_days" BIGINT,
+                    "site_host" VARCHAR
                 )
                 """
             )
+            for col_name, col_type in (
+                ("tier", "VARCHAR"),
+                ("is_partial", "BOOLEAN"),
+                ("since_days", "BIGINT"),
+                ("site_host", "VARCHAR"),
+            ):
+                cur.execute(
+                    f'ALTER TABLE {self._fq("_jirapipe_state")} ADD COLUMN IF NOT EXISTS "{col_name}" {col_type}'
+                )
             cur.execute(
                 """
                 SELECT column_name, data_type
                 FROM information_schema.columns
-                WHERE table_schema = %s AND LOWER(table_name) = 'issues'
+                WHERE table_catalog = %s AND table_schema = %s AND LOWER(table_name) = 'issues'
                 """,
-                (self.schema,),
+                (self.database, self.schema),
             )
             for col_name, dtype in cur.fetchall() or []:
                 self._issue_columns[str(col_name).lower()] = str(dtype)
@@ -288,6 +357,51 @@ class SnowflakeDestination:
         finally:
             cur.close()
 
+    def list_source_keys(self) -> list[str]:
+        cur = self.conn.cursor()
+        try:
+            cur.execute(f'SELECT "source_key" FROM {self._fq("_jirapipe_state")}')
+            return [str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None]
+        finally:
+            cur.close()
+
+    def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
+        cur = self.conn.cursor()
+        try:
+            cur.execute(
+                f"""
+                SELECT "watermark_utc", "updated_at", "last_run_issues", "tier", "is_partial", "since_days", "site_host"
+                FROM {self._fq("_jirapipe_state")}
+                WHERE "source_key" = %s
+                LIMIT 1
+                """,
+                (source_key,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            wm = row[0]
+            upd = row[1]
+            return {
+                "watermark_utc": (
+                    (wm.astimezone(timezone.utc) if wm.tzinfo else wm.replace(tzinfo=timezone.utc)).isoformat()
+                    if isinstance(wm, datetime)
+                    else wm
+                ),
+                "updated_at": (
+                    (upd.astimezone(timezone.utc) if upd.tzinfo else upd.replace(tzinfo=timezone.utc)).isoformat()
+                    if isinstance(upd, datetime)
+                    else upd
+                ),
+                "last_run_issues": row[2],
+                "tier": row[3],
+                "is_partial": bool(row[4]) if row[4] is not None else False,
+                "since_days": row[5],
+                "site_host": row[6],
+            }
+        finally:
+            cur.close()
+
     def get_watermark(self, source_key: str) -> datetime | None:
         cur = self.conn.cursor()
         try:
@@ -305,20 +419,40 @@ class SnowflakeDestination:
         finally:
             cur.close()
 
-    def save_watermark(self, source_key: str, watermark_utc: datetime, synced_issues: int) -> None:
+    def save_watermark(
+        self,
+        source_key: str,
+        watermark_utc: datetime,
+        synced_issues: int,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         wm_iso = watermark_utc.astimezone(timezone.utc).isoformat()
+        meta = metadata or {}
         row = {
             "source_key": source_key,
             "watermark_utc": wm_iso,
             "updated_at": now_iso,
             "last_run_issues": synced_issues,
+            "tier": str(meta["tier"]) if meta.get("tier") is not None else None,
+            "is_partial": bool(meta.get("is_partial", False)),
+            "since_days": (
+                int(meta["since_days"])
+                if isinstance(meta.get("since_days"), int) and not isinstance(meta.get("since_days"), bool)
+                else None
+            ),
+            "site_host": str(meta["site_host"]) if meta.get("site_host") is not None else None,
         }
         cols = [
             ("source_key", "VARCHAR"),
             ("watermark_utc", "TIMESTAMP_TZ"),
             ("updated_at", "TIMESTAMP_TZ"),
             ("last_run_issues", "BIGINT"),
+            ("tier", "VARCHAR"),
+            ("is_partial", "BOOLEAN"),
+            ("since_days", "BIGINT"),
+            ("site_host", "VARCHAR"),
         ]
         self._merge_table("_jirapipe_state", "source_key", cols, [row])
 
@@ -340,7 +474,7 @@ class SnowflakeDestination:
         if not deduped:
             return 0
 
-        stg_name = f"stg_{table_name}"
+        stg_name = f"stg_{table_name}_{uuid.uuid4().hex[:8]}"
         col_defs = ", ".join(f'"{c}" {dtype}' for c, dtype in cols)
         col_names = [c for c, _ in cols]
         col_list = ", ".join(f'"{c}"' for c in col_names)
@@ -348,12 +482,18 @@ class SnowflakeDestination:
         non_pk = [c for c in col_names if c != pk]
         update_set = ", ".join(f'T."{c}" = S."{c}"' for c in non_pk)
         insert_vals = ", ".join(f'S."{c}"' for c in col_names)
+        chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
 
         cur = self.conn.cursor()
         try:
             cur.execute(f'CREATE OR REPLACE TEMPORARY TABLE "{stg_name}" ({col_defs})')
-            values = [tuple(_serialize_sf_val(r.get(c)) for c in col_names) for r in deduped]
-            cur.executemany(f'INSERT INTO "{stg_name}" ({col_list}) VALUES ({placeholders})', values)
+            values = [
+                tuple(_serialize_sf_val(r.get(c), dtype) for c, dtype in cols)
+                for r in deduped
+            ]
+            insert_sql = f'INSERT INTO "{stg_name}" ({col_list}) VALUES ({placeholders})'
+            for idx in range(0, len(values), chunk_size):
+                cur.executemany(insert_sql, values[idx : idx + chunk_size])
             cur.execute(
                 f"""
                 MERGE INTO {self._fq(table_name)} AS T
@@ -363,8 +503,11 @@ class SnowflakeDestination:
                 WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({insert_vals})
                 """
             )
-            cur.execute(f'DROP TABLE IF EXISTS "{stg_name}"')
         finally:
+            try:
+                cur.execute(f'DROP TABLE IF EXISTS "{stg_name}"')
+            except Exception:
+                pass
             cur.close()
         return len(deduped)
 

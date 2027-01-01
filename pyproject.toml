@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jirapipe"
-version = "1.2.0"
+version = "1.2.1"
 description = "Customer-VPC Docker and GitHub Action runner syncing Jira & JSM Cloud into Postgres, Parquet, S3/R2, BigQuery, and Snowflake."
 readme = "README.md"
 license = { text = "Oak Labs LLC Source-Available License (see LICENSE)" }

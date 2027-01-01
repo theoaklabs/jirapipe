@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from google.cloud import bigquery
 
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, parse_jira_timestamp
 
-BQ_PROJECT_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
-BQ_DATASET_RE = re.compile(r"^[A-Za-z0-9_]+$")
+BQ_PROJECT_RE = re.compile(r"\A[A-Za-z0-9._:-]{1,128}\Z")
+BQ_DATASET_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
+BQ_LOCATION_RE = re.compile(r"\A[A-Za-z0-9_-]{2,64}\Z")
+_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 
 SQL_TO_BQ_TYPE: dict[str, str] = {
     "TEXT": "STRING",
@@ -137,6 +140,10 @@ STATE_SCHEMA = [
     bigquery.SchemaField("watermark_utc", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("last_run_issues", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("tier", "STRING"),
+    bigquery.SchemaField("is_partial", "BOOL"),
+    bigquery.SchemaField("since_days", "INT64"),
+    bigquery.SchemaField("site_host", "STRING"),
 ]
 
 
@@ -147,33 +154,70 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         if val is None:
             out[sf.name] = None
             continue
-        if isinstance(val, datetime):
-            if sf.field_type == "STRING":
-                out[sf.name] = val.astimezone(timezone.utc).isoformat()
+        if sf.field_type == "STRING":
+            if isinstance(val, datetime):
+                aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+                out[sf.name] = aware.isoformat()
             else:
-                out[sf.name] = val.astimezone(timezone.utc).isoformat()
-        elif sf.field_type == "STRING":
-            out[sf.name] = str(val)
+                out[sf.name] = str(val)
+        elif sf.field_type == "TIMESTAMP":
+            if isinstance(val, datetime):
+                aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+                out[sf.name] = aware.isoformat()
+            else:
+                parsed_ts = parse_jira_timestamp(str(val))
+                out[sf.name] = parsed_ts.isoformat() if parsed_ts is not None else None
+        elif sf.field_type == "DATE":
+            if isinstance(val, datetime):
+                out[sf.name] = val.date().isoformat()
+            elif isinstance(val, date):
+                out[sf.name] = val.isoformat()
+            else:
+                cand = str(val).strip()
+                if _STRICT_DATE_RE.match(cand):
+                    try:
+                        date.fromisoformat(cand)
+                        out[sf.name] = cand
+                    except ValueError:
+                        out[sf.name] = None
+                else:
+                    out[sf.name] = None
         elif sf.field_type == "FLOAT64":
             if isinstance(val, bool):
                 out[sf.name] = None
             else:
                 try:
-                    out[sf.name] = float(val)
+                    fval = float(val)
+                    out[sf.name] = fval if math.isfinite(fval) else None
                 except (TypeError, ValueError):
                     out[sf.name] = None
         elif sf.field_type == "INT64":
             if isinstance(val, bool):
-                out[sf.name] = int(val)
+                out[sf.name] = None
             else:
                 try:
                     out[sf.name] = int(val)
                 except (TypeError, ValueError):
                     out[sf.name] = None
         elif sf.field_type == "BOOL":
-            out[sf.name] = bool(val)
+            if isinstance(val, bool):
+                out[sf.name] = val
+            elif isinstance(val, str):
+                low = val.strip().lower()
+                if low in {"true", "1", "yes"}:
+                    out[sf.name] = True
+                elif low in {"false", "0", "no"}:
+                    out[sf.name] = False
+                else:
+                    out[sf.name] = None
+            else:
+                out[sf.name] = bool(val)
         else:
-            out[sf.name] = val
+            if isinstance(val, datetime):
+                aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+                out[sf.name] = aware.isoformat()
+            else:
+                out[sf.name] = val
     return out
 
 
@@ -193,9 +237,12 @@ class BigQueryDestination:
             raise ValueError(f"Invalid BigQuery project_id '{project_id}'.")
         if not BQ_DATASET_RE.match(dataset_id):
             raise ValueError(f"Invalid BigQuery dataset_id '{dataset_id}'.")
+        if not BQ_LOCATION_RE.match(location):
+            raise ValueError(f"Invalid BigQuery location '{location}'.")
         self.project_id = project_id
         self.dataset_id = dataset_id
         self.location = location
+        self._owns_client = client is None
         self.client = client or bigquery.Client(project=project_id, location=location)
         self.deferred_merge = deferred_merge
         self.defers_commit = deferred_merge
@@ -203,6 +250,18 @@ class BigQueryDestination:
         self._pending_rows: dict[str, list[dict[str, Any]]] = {}
         self._pending_customfield_types: dict[str, str] = {}
         self.ensure_schema()
+
+    def close(self) -> None:
+        if self._owns_client:
+            close_fn = getattr(self.client, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> "BigQueryDestination":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def _table_id(self, table_name: str) -> str:
         return f"{self.project_id}.{self.dataset_id}.{table_name}"
@@ -217,8 +276,15 @@ class BigQueryDestination:
             tbl = bigquery.Table(self._table_id(table_name), schema=schema)
             self.client.create_table(tbl, exists_ok=True)
 
-        state_tbl = bigquery.Table(self._table_id("_jirapipe_state"), schema=STATE_SCHEMA)
+        state_id = self._table_id("_jirapipe_state")
+        state_tbl = bigquery.Table(state_id, schema=STATE_SCHEMA)
         self.client.create_table(state_tbl, exists_ok=True)
+        existing_state = self.client.get_table(state_id)
+        existing_names = {f.name for f in existing_state.schema}
+        missing = [sf for sf in STATE_SCHEMA if sf.name not in existing_names]
+        if missing:
+            existing_state.schema = list(existing_state.schema) + missing
+            self.client.update_table(existing_state, ["schema"])
 
     def evolve_customfield_columns(self, customfield_types: dict[str, str]) -> list[bigquery.SchemaField]:
         issues_table = self.client.get_table(self._table_id("issues"))
@@ -240,6 +306,45 @@ class BigQueryDestination:
             self.client.update_table(issues_table, ["schema"])
         return new_schema
 
+    def list_source_keys(self) -> list[str]:
+        sql = f'SELECT source_key FROM `{self._table_id("_jirapipe_state")}`'
+        rows = list(self.client.query(sql).result())
+        return [str(r["source_key"]) for r in rows if r.get("source_key") is not None]
+
+    def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
+        sql = f"""
+            SELECT watermark_utc, updated_at, last_run_issues, tier, is_partial, since_days, site_host
+            FROM `{self._table_id("_jirapipe_state")}`
+            WHERE source_key = @source_key
+            LIMIT 1
+        """
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", source_key)]
+        )
+        rows = list(self.client.query(sql, job_config=job_config).result())
+        if not rows:
+            return None
+        row = rows[0]
+        wm = row.get("watermark_utc")
+        upd = row.get("updated_at")
+        return {
+            "watermark_utc": (
+                (wm.astimezone(timezone.utc) if wm.tzinfo else wm.replace(tzinfo=timezone.utc)).isoformat()
+                if isinstance(wm, datetime)
+                else wm
+            ),
+            "updated_at": (
+                (upd.astimezone(timezone.utc) if upd.tzinfo else upd.replace(tzinfo=timezone.utc)).isoformat()
+                if isinstance(upd, datetime)
+                else upd
+            ),
+            "last_run_issues": row.get("last_run_issues"),
+            "tier": row.get("tier"),
+            "is_partial": bool(row.get("is_partial")) if row.get("is_partial") is not None else False,
+            "since_days": row.get("since_days"),
+            "site_host": row.get("site_host"),
+        }
+
     def get_watermark(self, source_key: str) -> datetime | None:
         sql = f"""
             SELECT watermark_utc
@@ -258,14 +363,30 @@ class BigQueryDestination:
             return val.astimezone(timezone.utc) if val.tzinfo else val.replace(tzinfo=timezone.utc)
         return parse_jira_timestamp(str(val))
 
-    def save_watermark(self, source_key: str, watermark_utc: datetime, synced_issues: int) -> None:
+    def save_watermark(
+        self,
+        source_key: str,
+        watermark_utc: datetime,
+        synced_issues: int,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         wm_iso = watermark_utc.astimezone(timezone.utc).isoformat()
+        meta = metadata or {}
         row = {
             "source_key": source_key,
             "watermark_utc": wm_iso,
             "updated_at": now_iso,
             "last_run_issues": synced_issues,
+            "tier": str(meta["tier"]) if meta.get("tier") is not None else None,
+            "is_partial": bool(meta.get("is_partial", False)),
+            "since_days": (
+                int(meta["since_days"])
+                if isinstance(meta.get("since_days"), int) and not isinstance(meta.get("since_days"), bool)
+                else None
+            ),
+            "site_host": str(meta["site_host"]) if meta.get("site_host") is not None else None,
         }
         self._merge_rows("_jirapipe_state", "source_key", STATE_SCHEMA, [row])
 
@@ -279,21 +400,25 @@ class BigQueryDestination:
         if not rows:
             return 0
         deduped_by_pk: dict[str, dict[str, Any]] = {}
-        passthrough: list[dict[str, Any]] = []
         for row in rows:
             key = row.get(pk)
             if key is None or key == "":
-                passthrough.append(row)
-            else:
-                deduped_by_pk[str(key)] = row
-        deduped_rows = list(deduped_by_pk.values()) + passthrough
+                continue
+            deduped_by_pk[str(key)] = row
+        deduped_rows = list(deduped_by_pk.values())
+        if not deduped_rows:
+            return 0
 
         target_id = self._table_id(table_name)
         staging_id = f"{target_id}__stg_{uuid.uuid4().hex[:10]}"
         staging_tbl = bigquery.Table(staging_id, schema=schema_fields)
+        staging_tbl.expires = datetime.now(timezone.utc) + timedelta(hours=24)
         self.client.create_table(staging_tbl, exists_ok=True)
         try:
-            job_cfg = bigquery.LoadJobConfig(schema=schema_fields)
+            job_cfg = bigquery.LoadJobConfig(
+                schema=schema_fields,
+                write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+            )
             for idx in range(0, len(deduped_rows), self.load_chunk_size):
                 chunk = deduped_rows[idx : idx + self.load_chunk_size]
                 payload = [_serialize_bq_row(r, schema_fields) for r in chunk]

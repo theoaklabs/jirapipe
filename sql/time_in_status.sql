@@ -1,5 +1,6 @@
 -- JiraPipe Analytics Starter Pack: Time in Status (Hours & Days)
--- Compatible with PostgreSQL, DuckDB (on Parquet/S3), BigQuery, and Snowflake.
+-- Default syntax: PostgreSQL and DuckDB (on Parquet/S3).
+-- BigQuery/Snowflake dialect adaptations noted inline below.
 -- Uses JiraPipe's reconstructed initial creation rows (is_initial_state = TRUE)
 -- so time spent in the initial status is never lost.
 
@@ -19,16 +20,16 @@ WITH status_events AS (
       AND to_string IS NOT NULL
 )
 SELECT
-    e.issue_key,
+    COALESCE(i.issue_key, e.issue_key) AS issue_key,
     i.project_key,
     i.issue_type,
     e.status_name,
     e.entered_at,
     COALESCE(e.exited_at, CURRENT_TIMESTAMP) AS exited_or_now_at,
     e.is_initial_state,
-    -- DuckDB/Postgres: EXTRACT(EPOCH FROM ...) / 3600.0
-    -- BigQuery: TIMESTAMP_DIFF(..., SECOND) / 3600.0
-    -- Snowflake: DATEDIFF('second', ..., ...) / 3600.0
+    -- Postgres/DuckDB: EXTRACT(EPOCH FROM ...) / 3600.0
+    -- BigQuery: TIMESTAMP_DIFF(COALESCE(e.exited_at, CURRENT_TIMESTAMP()), e.entered_at, SECOND) / 3600.0
+    -- Snowflake: DATEDIFF('second', e.entered_at, COALESCE(e.exited_at, CURRENT_TIMESTAMP())) / 3600.0
     ROUND(
         EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0,
         2
@@ -36,4 +37,4 @@ SELECT
 FROM status_events AS e
 LEFT JOIN issues AS i
     ON i.issue_id = e.issue_id
-ORDER BY e.issue_key ASC, e.entered_at ASC;
+ORDER BY COALESCE(i.issue_key, e.issue_key) ASC, e.entered_at ASC;

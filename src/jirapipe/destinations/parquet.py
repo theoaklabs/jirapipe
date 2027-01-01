@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -25,12 +26,63 @@ TABLE_PKS: dict[str, str] = {
     "jsm_sla_cycles": "sla_cycle_id",
 }
 
+_SAFE_PART_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _safe_partition_key(raw: Any) -> str:
+    """Sanitize a Jira project key for safe filesystem / object-store partitioning."""
+    if raw is None:
+        return "UNKNOWN"
+    cleaned = _SAFE_PART_RE.sub("", str(raw).strip())
+    return cleaned or "UNKNOWN"
+
+
+def _arrow_type_family(arrow_type: pa.DataType) -> str | None:
+    if pa.types.is_null(arrow_type):
+        return None
+    if pa.types.is_boolean(arrow_type):
+        return "bool"
+    if pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type):
+        return "number"
+    if pa.types.is_timestamp(arrow_type):
+        return "timestamp"
+    if pa.types.is_date(arrow_type):
+        return "date"
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
+        return "string"
+    return str(arrow_type)
+
+
+def _py_val_family(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return "bool"
+    if isinstance(val, (int, float)):
+        return "number"
+    if isinstance(val, datetime):
+        return "timestamp"
+    if isinstance(val, date):
+        return "date"
+    return "string"
+
+
+def _stringify_value(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+        return dt.isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    return str(val)
+
 
 def rows_to_aligned_arrow_table(
     rows: list[dict[str, Any]],
     existing_schema: pa.Schema | None = None,
 ) -> pa.Table:
-    """Convert row dicts to a PyArrow Table aligned with any prior schema via permissive unification."""
+    """Convert row dicts to a PyArrow Table aligned with any prior schema, widening type conflicts to string."""
     col_names: list[str] = []
     seen_cols: set[str] = set()
     for row in rows:
@@ -39,18 +91,81 @@ def rows_to_aligned_arrow_table(
                 seen_cols.add(col)
                 col_names.append(col)
 
-    normalized_rows = [{c: row.get(c) for c in col_names} for row in rows]
-    new_table = pa.Table.from_pylist(normalized_rows)
+    existing_field_map: dict[str, pa.Field] = {}
     if existing_schema is not None:
-        unified = pa.unify_schemas([existing_schema, new_table.schema], promote_options="permissive")
-        cols_data = {
-            name: (
-                new_table[name]
-                if name in new_table.column_names
-                else pa.nulls(new_table.num_rows, type=unified.field(name).type)
-            )
-            for name in unified.names
-        }
+        for fld in existing_schema:
+            existing_field_map[fld.name] = fld
+
+    widen_to_string: set[str] = set()
+    col_families: dict[str, set[str]] = {}
+    all_cols = list(col_names)
+    for col in col_names:
+        fams: set[str] = set()
+        if col in existing_field_map:
+            ex_fam = _arrow_type_family(existing_field_map[col].type)
+            if ex_fam is not None:
+                fams.add(ex_fam)
+        for row in rows:
+            val = row.get(col)
+            vfam = _py_val_family(val)
+            if vfam is not None:
+                fams.add(vfam)
+        col_families[col] = fams
+        if len(fams) > 1:
+            widen_to_string.add(col)
+
+    # Normalize values row-by-row (naive datetimes -> UTC, incompatible columns -> str)
+    normalized_rows: list[dict[str, Any]] = []
+    for row in rows:
+        out_row: dict[str, Any] = {}
+        for col in all_cols:
+            val = row.get(col)
+            if val is None:
+                out_row[col] = None
+            elif col in widen_to_string:
+                out_row[col] = _stringify_value(val)
+            elif isinstance(val, datetime):
+                out_row[col] = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+            else:
+                out_row[col] = val
+        normalized_rows.append(out_row)
+
+    # Build PyArrow arrays column-by-column so all-null columns respect existing typed schema
+    arrays: dict[str, pa.Array] = {}
+    num_rows = len(normalized_rows)
+    for col in all_cols:
+        col_vals = [r[col] for r in normalized_rows]
+        if col in widen_to_string:
+            arrays[col] = pa.array(col_vals, type=pa.string())
+        elif all(v is None for v in col_vals) and col in existing_field_map:
+            ex_type = existing_field_map[col].type
+            if not pa.types.is_null(ex_type):
+                arrays[col] = pa.nulls(num_rows, type=ex_type)
+            else:
+                arrays[col] = pa.array(col_vals)
+        else:
+            arrays[col] = pa.array(col_vals)
+
+    new_table = pa.table(arrays)
+    if existing_schema is not None:
+        adjusted_fields = [
+            pa.field(fld.name, pa.string(), nullable=True)
+            if fld.name in widen_to_string
+            else fld
+            for fld in existing_schema
+        ]
+        adjusted_existing = pa.schema(adjusted_fields)
+        unified = pa.unify_schemas([adjusted_existing, new_table.schema], promote_options="permissive")
+        cols_data: dict[str, pa.Array] = {}
+        for name in unified.names:
+            target_type = unified.field(name).type
+            if name in new_table.column_names:
+                arr = new_table[name]
+                if arr.type != target_type:
+                    arr = arr.cast(target_type, safe=False)
+                cols_data[name] = arr
+            else:
+                cols_data[name] = pa.nulls(new_table.num_rows, type=target_type)
         new_table = pa.table(cols_data, schema=unified)
     return new_table
 
@@ -103,10 +218,29 @@ class ParquetDestination:
         # Map relative target path (e.g. "issues/part-00000.parquet") -> (pk, list[staged_chunk_paths])
         self._staged_targets: dict[str, tuple[str, list[Path]]] = {}
 
+    def close(self) -> None:
+        """Clean up any leftover temporary staging directory."""
+        self._staged_targets.clear()
+        if self._staging_dir is not None and self._staging_dir.exists():
+            shutil.rmtree(self._staging_dir, ignore_errors=True)
+        self._staging_dir = None
+
+    def __enter__(self) -> "ParquetDestination":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def _load_state(self) -> dict[str, Any]:
         if not self.state_path.exists():
             return {}
-        return json.loads(self.state_path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupt _jirapipe_state.json at {self.state_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Corrupt _jirapipe_state.json at {self.state_path}: expected JSON object.")
+        return data
 
     def list_source_keys(self) -> list[str]:
         return list(self._load_state().keys())
@@ -180,6 +314,38 @@ class ParquetDestination:
             cls._atomic_write_arrow(path, merged_table)
         return len(incoming_rows)
 
+    def _prune_moved_issues_from_other_partitions(
+        self,
+        ids_by_target: dict[str, set[str]],
+    ) -> None:
+        if not ids_by_target:
+            return
+        issues_dir = self.output_dir / "issues"
+        if not issues_dir.exists():
+            return
+        for part_file in sorted(issues_dir.glob("project=*/part-00000.parquet")):
+            rel = part_file.relative_to(self.output_dir).as_posix()
+            ids_to_remove: set[str] = set()
+            for target_rel, id_set in ids_by_target.items():
+                if target_rel != rel:
+                    ids_to_remove.update(id_set)
+            if not ids_to_remove:
+                continue
+            table = pq.read_table(part_file)
+            rows = table.to_pylist()
+            kept = [r for r in rows if str(r.get("issue_id") or "") not in ids_to_remove]
+            if len(kept) == len(rows):
+                continue
+            if kept:
+                rewritten = rows_to_aligned_arrow_table(kept, existing_schema=table.schema)
+                self._atomic_write_arrow(part_file, rewritten)
+            else:
+                part_file.unlink(missing_ok=True)
+                try:
+                    part_file.parent.rmdir()
+                except OSError:
+                    pass
+
     def _stage_chunk(self, rel_target: str, pk: str, rows: list[dict[str, Any]]) -> int:
         if not rows:
             return 0
@@ -206,12 +372,19 @@ class ParquetDestination:
             if self.partition_issues_by_project:
                 by_proj: dict[str, list[dict[str, Any]]] = {}
                 for row in batch.issues:
-                    pkey = str(row.get("project_key") or "UNKNOWN")
+                    pkey = _safe_partition_key(row.get("project_key"))
                     by_proj.setdefault(pkey, []).append(row)
                 written = 0
+                ids_by_target: dict[str, set[str]] = {}
                 for pkey, rows in by_proj.items():
                     rel = f"issues/project={pkey}/part-00000.parquet"
                     written += self._write_or_stage(rel, "issue_id", rows)
+                    if not self.deferred_compaction:
+                        ids_by_target[rel] = {
+                            str(r.get("issue_id") or "") for r in rows if r.get("issue_id")
+                        }
+                if not self.deferred_compaction:
+                    self._prune_moved_issues_from_other_partitions(ids_by_target)
                 counts["issues"] = written
             else:
                 counts["issues"] = self._write_or_stage("issues/part-00000.parquet", "issue_id", batch.issues)
@@ -229,6 +402,7 @@ class ParquetDestination:
         """Compact all staged chunks into atomic PK-deduplicated target Parquet files once."""
         if not self._staged_targets:
             return
+        ids_by_issue_target: dict[str, set[str]] = {}
         try:
             for rel_target, (pk, chunk_paths) in self._staged_targets.items():
                 target_path = self.output_dir / rel_target
@@ -239,8 +413,11 @@ class ParquetDestination:
                 merged = merge_arrow_tables(existing_table, incoming_rows, pk)
                 if merged is not None:
                     self._atomic_write_arrow(target_path, merged)
+                if self.partition_issues_by_project and rel_target.startswith("issues/project="):
+                    ids_by_issue_target[rel_target] = {
+                        str(r.get("issue_id") or "") for r in incoming_rows if r.get("issue_id")
+                    }
+            if self.partition_issues_by_project and ids_by_issue_target:
+                self._prune_moved_issues_from_other_partitions(ids_by_issue_target)
         finally:
-            self._staged_targets.clear()
-            if self._staging_dir is not None and self._staging_dir.exists():
-                shutil.rmtree(self._staging_dir, ignore_errors=True)
-            self._staging_dir = None
+            self.close()

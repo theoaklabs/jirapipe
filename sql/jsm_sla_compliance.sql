@@ -1,4 +1,5 @@
 -- JiraPipe Analytics Starter Pack: Jira Service Management (JSM) SLA Compliance
+-- Averages elapsed and goal minutes over completed cycles so open tickets do not skew metrics.
 
 SELECT
     c.sla_name,
@@ -11,8 +12,8 @@ SELECT
         / NULLIF(SUM(CASE WHEN c.is_completed THEN 1 ELSE 0 END), 0),
         2
     ) AS compliance_pct,
-    ROUND(AVG(c.elapsed_millis) / 60000.0, 2) AS avg_elapsed_minutes,
-    ROUND(AVG(c.goal_millis) / 60000.0, 2) AS avg_goal_minutes
+    ROUND(AVG(CASE WHEN c.is_completed THEN c.elapsed_millis END) / 60000.0, 2) AS avg_elapsed_minutes,
+    ROUND(AVG(CASE WHEN c.is_completed THEN c.goal_millis END) / 60000.0, 2) AS avg_goal_minutes
 FROM jsm_sla_cycles AS c
 LEFT JOIN issues AS i
     ON i.issue_id = c.issue_id

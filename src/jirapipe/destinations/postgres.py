@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -10,7 +12,18 @@ from psycopg import sql
 
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch
 
+_PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
+_TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING"})
+_EXPECTED_PG_TYPE_FAMILIES: dict[str, frozenset[str]] = {
+    "DOUBLE PRECISION": frozenset({"DOUBLE PRECISION", "REAL", "NUMERIC", "INTEGER", "BIGINT"}),
+    "BOOLEAN": frozenset({"BOOLEAN"}),
+    "DATE": frozenset({"DATE"}),
+    "TIMESTAMPTZ": frozenset({"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}),
+    "TEXT": _TEXT_PG_TYPES,
+    "JSONB": frozenset({"JSONB", "JSON"}),
+}
 NARROWER_PG_TYPES = {
     "DOUBLE PRECISION",
     "REAL",
@@ -95,7 +108,7 @@ TABLE_DEFINITIONS: dict[str, tuple[str, list[tuple[str, str]]]] = {
             ("issue_key", "TEXT NOT NULL"),
             ("author_account_id", "TEXT"),
             ("author_display_name", "TEXT"),
-            ("time_spent_seconds", "INTEGER NOT NULL DEFAULT 0"),
+            ("time_spent_seconds", "BIGINT NOT NULL DEFAULT 0"),
             ("comment_text", "TEXT"),
             ("started_at", "TIMESTAMPTZ"),
             ("updated_at", "TIMESTAMPTZ"),
@@ -137,6 +150,8 @@ class PostgresDestination:
     """Idempotent Postgres writer using psycopg v3 upserts and customfield_* DDL evolution."""
 
     def __init__(self, dsn: str, schema: str = "public") -> None:
+        if not _PG_SCHEMA_RE.match(schema):
+            raise ValueError(f"Invalid PostgreSQL schema name '{schema}'.")
         self.dsn = dsn
         self.schema = schema
         self._conn = psycopg.connect(dsn)
@@ -151,33 +166,126 @@ class PostgresDestination:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _safe_rollback(self) -> None:
+        rollback_fn = getattr(self._conn, "rollback", None)
+        if callable(rollback_fn):
+            try:
+                rollback_fn()
+            except Exception:
+                pass
+
     def ensure_schema(self) -> None:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
-            )
-            for table_name, (_, cols) in TABLE_DEFINITIONS.items():
-                col_defs = [sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(t)) for c, t in cols]
+        try:
+            with self._conn.cursor() as cur:
                 cur.execute(
-                    sql.SQL("CREATE TABLE IF NOT EXISTS {}.{} ({})").format(
+                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
+                )
+                for table_name, (_, cols) in TABLE_DEFINITIONS.items():
+                    col_defs = [sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(t)) for c, t in cols]
+                    cur.execute(
+                        sql.SQL("CREATE TABLE IF NOT EXISTS {}.{} ({})").format(
+                            sql.Identifier(self.schema),
+                            sql.Identifier(table_name),
+                            sql.SQL(", ").join(col_defs),
+                        )
+                    )
+                cur.execute(
+                    sql.SQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS {}._jirapipe_state (
+                            source_key TEXT PRIMARY KEY,
+                            watermark_utc TIMESTAMPTZ NOT NULL,
+                            updated_at TIMESTAMPTZ NOT NULL,
+                            last_run_issues INTEGER NOT NULL DEFAULT 0,
+                            tier TEXT,
+                            is_partial BOOLEAN NOT NULL DEFAULT FALSE,
+                            since_days INTEGER,
+                            site_host TEXT
+                        )
+                        """
+                    ).format(sql.Identifier(self.schema))
+                )
+                for col_name, col_def in (
+                    ("tier", "TEXT"),
+                    ("is_partial", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                    ("since_days", "INTEGER"),
+                    ("site_host", "TEXT"),
+                ):
+                    cur.execute(
+                        sql.SQL("ALTER TABLE {}._jirapipe_state ADD COLUMN IF NOT EXISTS {} {}").format(
+                            sql.Identifier(self.schema),
+                            sql.Identifier(col_name),
+                            sql.SQL(col_def),
+                        )
+                    )
+                cur.execute(
+                    sql.SQL(
+                        "CREATE INDEX IF NOT EXISTS {} ON {}.issue_field_history (issue_id, field_id, changed_at)"
+                    ).format(
+                        sql.Identifier("idx_jp_hist_issue_field_ts"),
                         sql.Identifier(self.schema),
-                        sql.Identifier(table_name),
-                        sql.SQL(", ").join(col_defs),
                     )
                 )
+                cur.execute(
+                    sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.worklogs (issue_id)").format(
+                        sql.Identifier("idx_jp_worklogs_issue_id"),
+                        sql.Identifier(self.schema),
+                    )
+                )
+                cur.execute(
+                    sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.jsm_sla_cycles (issue_id)").format(
+                        sql.Identifier("idx_jp_sla_issue_id"),
+                        sql.Identifier(self.schema),
+                    )
+                )
+            self._conn.commit()
+        except Exception:
+            self._safe_rollback()
+            raise
+
+    def list_source_keys(self) -> list[str]:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("SELECT source_key FROM {}._jirapipe_state").format(
+                    sql.Identifier(self.schema)
+                )
+            )
+            return [str(r[0]) for r in (cur.fetchall() or []) if r and r[0] is not None]
+
+    def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
+        with self._conn.cursor() as cur:
             cur.execute(
                 sql.SQL(
                     """
-                    CREATE TABLE IF NOT EXISTS {}._jirapipe_state (
-                        source_key TEXT PRIMARY KEY,
-                        watermark_utc TIMESTAMPTZ NOT NULL,
-                        updated_at TIMESTAMPTZ NOT NULL,
-                        last_run_issues INTEGER NOT NULL DEFAULT 0
-                    )
+                    SELECT watermark_utc, updated_at, last_run_issues, tier, is_partial, since_days, site_host
+                    FROM {}._jirapipe_state
+                    WHERE source_key = %s
                     """
-                ).format(sql.Identifier(self.schema))
+                ).format(sql.Identifier(self.schema)),
+                (source_key,),
             )
-        self._conn.commit()
+            row = cur.fetchone()
+            if not row:
+                return None
+            wm = row[0]
+            upd = row[1]
+            return {
+                "watermark_utc": (
+                    (wm.astimezone(timezone.utc) if wm.tzinfo else wm.replace(tzinfo=timezone.utc)).isoformat()
+                    if isinstance(wm, datetime)
+                    else wm
+                ),
+                "updated_at": (
+                    (upd.astimezone(timezone.utc) if upd.tzinfo else upd.replace(tzinfo=timezone.utc)).isoformat()
+                    if isinstance(upd, datetime)
+                    else upd
+                ),
+                "last_run_issues": row[2],
+                "tier": row[3],
+                "is_partial": bool(row[4]) if row[4] is not None else False,
+                "since_days": row[5],
+                "site_host": row[6],
+            }
 
     def get_watermark(self, source_key: str) -> datetime | None:
         with self._conn.cursor() as cur:
@@ -193,23 +301,54 @@ class PostgresDestination:
             dt = row[0]
             return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
-    def save_watermark(self, source_key: str, watermark_utc: datetime, synced_issues: int) -> None:
+    def save_watermark(
+        self,
+        source_key: str,
+        watermark_utc: datetime,
+        synced_issues: int,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         now = datetime.now(timezone.utc)
-        with self._conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    """
-                    INSERT INTO {}._jirapipe_state (source_key, watermark_utc, updated_at, last_run_issues)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (source_key) DO UPDATE SET
-                        watermark_utc = EXCLUDED.watermark_utc,
-                        updated_at = EXCLUDED.updated_at,
-                        last_run_issues = EXCLUDED.last_run_issues
-                    """
-                ).format(sql.Identifier(self.schema)),
-                (source_key, watermark_utc.astimezone(timezone.utc), now, synced_issues),
-            )
-        self._conn.commit()
+        meta = metadata or {}
+        tier = str(meta["tier"]) if meta.get("tier") is not None else None
+        is_partial = bool(meta.get("is_partial", False))
+        since_days_val = meta.get("since_days")
+        since_days = int(since_days_val) if isinstance(since_days_val, int) and not isinstance(since_days_val, bool) else None
+        site_host = str(meta["site_host"]) if meta.get("site_host") is not None else None
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        """
+                        INSERT INTO {}._jirapipe_state
+                            (source_key, watermark_utc, updated_at, last_run_issues, tier, is_partial, since_days, site_host)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (source_key) DO UPDATE SET
+                            watermark_utc = EXCLUDED.watermark_utc,
+                            updated_at = EXCLUDED.updated_at,
+                            last_run_issues = EXCLUDED.last_run_issues,
+                            tier = EXCLUDED.tier,
+                            is_partial = EXCLUDED.is_partial,
+                            since_days = EXCLUDED.since_days,
+                            site_host = EXCLUDED.site_host
+                        """
+                    ).format(sql.Identifier(self.schema)),
+                    (
+                        source_key,
+                        watermark_utc.astimezone(timezone.utc),
+                        now,
+                        synced_issues,
+                        tier,
+                        is_partial,
+                        since_days,
+                        site_host,
+                    ),
+                )
+            self._conn.commit()
+        except Exception:
+            self._safe_rollback()
+            raise
 
     def get_existing_columns(self, table_name: str) -> dict[str, str]:
         with self._conn.cursor() as cur:
@@ -228,32 +367,39 @@ class PostgresDestination:
             return []
         existing = self.get_existing_columns("issues")
         added: list[str] = []
-        with self._conn.cursor() as cur:
-            for col_name, sql_type in sorted(customfield_types.items()):
-                if not CUSTOMFIELD_COL_RE.match(col_name):
-                    raise ValueError(f"Unsafe customfield column name '{col_name}'.")
-                if sql_type not in ALLOWED_SQL_TYPES:
-                    sql_type = "TEXT"
-                if col_name not in existing:
-                    cur.execute(
-                        sql.SQL("ALTER TABLE {}.issues ADD COLUMN IF NOT EXISTS {} {}").format(
-                            sql.Identifier(self.schema),
-                            sql.Identifier(col_name),
-                            sql.SQL(sql_type),
+        try:
+            with self._conn.cursor() as cur:
+                for col_name, sql_type in sorted(customfield_types.items()):
+                    if not CUSTOMFIELD_COL_RE.match(col_name):
+                        raise ValueError(f"Unsafe customfield column name '{col_name}'.")
+                    if sql_type not in ALLOWED_SQL_TYPES:
+                        sql_type = "TEXT"
+                    if col_name not in existing:
+                        cur.execute(
+                            sql.SQL("ALTER TABLE {}.issues ADD COLUMN IF NOT EXISTS {} {}").format(
+                                sql.Identifier(self.schema),
+                                sql.Identifier(col_name),
+                                sql.SQL(sql_type),
+                            )
                         )
-                    )
-                    added.append(col_name)
-                elif sql_type == "TEXT" and existing[col_name] in NARROWER_PG_TYPES:
-                    cur.execute(
-                        sql.SQL("ALTER TABLE {}.issues ALTER COLUMN {} TYPE TEXT USING {}::TEXT").format(
-                            sql.Identifier(self.schema),
-                            sql.Identifier(col_name),
-                            sql.Identifier(col_name),
-                        )
-                    )
-                    added.append(col_name)
-        if added:
-            self._conn.commit()
+                        added.append(col_name)
+                    else:
+                        ex_type = existing[col_name]
+                        expected_family = _EXPECTED_PG_TYPE_FAMILIES.get(sql_type, _TEXT_PG_TYPES)
+                        if ex_type not in _TEXT_PG_TYPES and ex_type in NARROWER_PG_TYPES and ex_type not in expected_family:
+                            cur.execute(
+                                sql.SQL("ALTER TABLE {}.issues ALTER COLUMN {} TYPE TEXT USING {}::TEXT").format(
+                                    sql.Identifier(self.schema),
+                                    sql.Identifier(col_name),
+                                    sql.Identifier(col_name),
+                                )
+                            )
+                            added.append(col_name)
+            if added:
+                self._conn.commit()
+        except Exception:
+            self._safe_rollback()
+            raise
         return added
 
     def _upsert_rows(
@@ -266,6 +412,17 @@ class PostgresDestination:
     ) -> int:
         if not rows:
             return 0
+        # Deduplicate by PK (keep latest) to prevent Postgres CardinalityViolation in ON CONFLICT DO UPDATE.
+        deduped_by_pk: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = row.get(pk)
+            if key is None or key == "":
+                continue
+            deduped_by_pk[str(key)] = row
+        deduped_rows = list(deduped_by_pk.values())
+        if not deduped_rows:
+            return 0
+
         non_pk = [c for c in columns if c != pk]
         col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
         placeholders = sql.SQL(", ").join(sql.Placeholder() for _ in columns)
@@ -284,51 +441,61 @@ class PostgresDestination:
         )
 
         values = []
-        for row in rows:
+        for row in deduped_rows:
             tup: list[Any] = []
             for col in columns:
                 val = row.get(col)
-                if val is not None and col_types and col_types.get(col) in {"TEXT", "CHARACTER VARYING"}:
-                    if not isinstance(val, str):
+                pg_type = (col_types or {}).get(col, "")
+                if val is not None:
+                    if isinstance(val, datetime):
+                        aware = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+                        val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else aware
+                    elif isinstance(val, float) and not math.isfinite(val):
+                        val = None
+                    elif pg_type in _TEXT_PG_TYPES and not isinstance(val, str):
                         val = str(val)
                 tup.append(val)
             values.append(tuple(tup))
 
         with self._conn.cursor() as cur:
             cur.executemany(stmt, values)
-        return len(rows)
+        return len(deduped_rows)
 
     def write_batch(self, batch: SyncBatch) -> dict[str, int]:
         counts: dict[str, int] = {}
-        self.evolve_customfield_columns(batch.customfield_types)
-        existing_issue_cols = self.get_existing_columns("issues")
+        try:
+            self.evolve_customfield_columns(batch.customfield_types)
+            existing_issue_cols = self.get_existing_columns("issues")
 
-        if batch.issues:
-            base_cols = [c for c, _ in BASE_ISSUE_COLUMNS]
-            dyn_cols = sorted(
-                {
-                    k
-                    for row in batch.issues
-                    for k in row.keys()
-                    if CUSTOMFIELD_COL_RE.match(k) and k in existing_issue_cols
-                }
-            )
-            all_issue_cols = base_cols + dyn_cols
-            counts["issues"] = self._upsert_rows(
-                "issues",
-                "issue_id",
-                all_issue_cols,
-                batch.issues,
-                col_types=existing_issue_cols,
-            )
+            if batch.issues:
+                base_cols = [c for c, _ in BASE_ISSUE_COLUMNS]
+                dyn_cols = sorted(
+                    {
+                        k
+                        for row in batch.issues
+                        for k in row.keys()
+                        if CUSTOMFIELD_COL_RE.match(k) and k in existing_issue_cols
+                    }
+                )
+                all_issue_cols = base_cols + dyn_cols
+                counts["issues"] = self._upsert_rows(
+                    "issues",
+                    "issue_id",
+                    all_issue_cols,
+                    batch.issues,
+                    col_types=existing_issue_cols,
+                )
 
-        for table_name, (pk, col_defs) in TABLE_DEFINITIONS.items():
-            if table_name == "issues":
-                continue
-            rows = getattr(batch, table_name, [])
-            if rows:
-                cols = [c for c, _ in col_defs]
-                counts[table_name] = self._upsert_rows(table_name, pk, cols, rows)
+            for table_name, (pk, col_defs) in TABLE_DEFINITIONS.items():
+                if table_name == "issues":
+                    continue
+                rows = getattr(batch, table_name, [])
+                if rows:
+                    cols = [c for c, _ in col_defs]
+                    counts[table_name] = self._upsert_rows(table_name, pk, cols, rows)
 
-        self._conn.commit()
+            self._conn.commit()
+        except Exception:
+            self._safe_rollback()
+            raise
         return counts

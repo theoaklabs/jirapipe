@@ -14,16 +14,33 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
-from jirapipe.destinations.parquet import TABLE_PKS, merge_arrow_tables, rows_to_aligned_arrow_table
+from jirapipe.destinations.parquet import (
+    TABLE_PKS,
+    _safe_partition_key,
+    merge_arrow_tables,
+    rows_to_aligned_arrow_table,
+)
 from jirapipe.transform import SyncBatch, parse_jira_timestamp
 
 
 def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     """Parse s3://bucket/optional/prefix into (bucket, prefix_without_leading_or_trailing_slash)."""
-    parsed = urlparse(s3_uri.strip())
+    if not isinstance(s3_uri, str):
+        raise ValueError("Invalid S3 URI. Expected format: s3://bucket/prefix")
+    raw = s3_uri.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
+    parsed = urlparse(raw)
     if parsed.scheme != "s3" or not parsed.netloc:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
+    if "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain userinfo, query, or fragment.")
     prefix = parsed.path.strip("/")
+    if prefix:
+        parts = [p for p in prefix.split("/") if p]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix must not contain '..'.")
+        prefix = "/".join(parts)
     return parsed.netloc, prefix
 
 
@@ -50,6 +67,9 @@ class S3ParquetDestination:
                 fs_kwargs["region"] = region
             if endpoint_url:
                 ep = endpoint_url.strip()
+                parsed_ep = urlparse(ep)
+                if "@" in parsed_ep.netloc or parsed_ep.username is not None or parsed_ep.password is not None:
+                    raise ValueError("S3 endpoint_url must not contain embedded userinfo credentials.")
                 if ep.startswith("http://"):
                     fs_kwargs["scheme"] = "http"
                     ep = ep[len("http://") :]
@@ -64,6 +84,18 @@ class S3ParquetDestination:
         self._staging_dir = Path(tempfile.mkdtemp(prefix="jirapipe-s3-"))
         self._chunk_seq = 0
         self._staged_targets: dict[str, tuple[str, list[Path]]] = {}
+
+    def close(self) -> None:
+        """Clean up local temporary staging directory."""
+        self._staged_targets.clear()
+        if self._staging_dir.exists():
+            shutil.rmtree(self._staging_dir, ignore_errors=True)
+
+    def __enter__(self) -> "S3ParquetDestination":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def _object_path(self, rel_path: str) -> str:
         rel_clean = rel_path.lstrip("/")
@@ -92,9 +124,15 @@ class S3ParquetDestination:
         obj_path = self._object_path("_jirapipe_state.json")
         if not self._exists(obj_path):
             return {}
-        with self.fs.open_input_stream(obj_path) as fh:
-            raw = fh.readall().decode("utf-8")
-        return json.loads(raw)
+        try:
+            with self.fs.open_input_stream(obj_path) as fh:
+                raw = fh.readall().decode("utf-8")
+            data = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"Corrupt _jirapipe_state.json at {obj_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Corrupt _jirapipe_state.json at {obj_path}: expected JSON object.")
+        return data
 
     def list_source_keys(self) -> list[str]:
         return list(self._load_state().keys())
@@ -146,6 +184,41 @@ class S3ParquetDestination:
         paths.append(chunk_path)
         return len(rows)
 
+    def _prune_moved_issues_from_other_partitions(
+        self,
+        ids_by_obj_path: dict[str, set[str]],
+    ) -> None:
+        if not ids_by_obj_path:
+            return
+        issues_prefix = self._object_path("issues")
+        info = self.fs.get_file_info(issues_prefix)
+        if info.type != pafs.FileType.Directory:
+            return
+        selector = pafs.FileSelector(issues_prefix, recursive=True)
+        for entry in self.fs.get_file_info(selector):
+            if entry.type != pafs.FileType.File:
+                continue
+            if not entry.path.endswith("/part-00000.parquet") or "/project=" not in entry.path:
+                continue
+            ids_to_remove: set[str] = set()
+            for target_obj, id_set in ids_by_obj_path.items():
+                if target_obj != entry.path:
+                    ids_to_remove.update(id_set)
+            if not ids_to_remove:
+                continue
+            table = self._read_remote_parquet(entry.path)
+            if table is None:
+                continue
+            rows = table.to_pylist()
+            kept = [r for r in rows if str(r.get("issue_id") or "") not in ids_to_remove]
+            if len(kept) == len(rows):
+                continue
+            if kept:
+                rewritten = rows_to_aligned_arrow_table(kept, existing_schema=table.schema)
+                self._write_remote_parquet(entry.path, rewritten)
+            else:
+                self.fs.delete_file(entry.path)
+
     def write_batch(self, batch: SyncBatch) -> dict[str, int]:
         counts: dict[str, int] = {}
 
@@ -153,7 +226,7 @@ class S3ParquetDestination:
             if self.partition_issues_by_project:
                 by_proj: dict[str, list[dict[str, Any]]] = {}
                 for row in batch.issues:
-                    pkey = str(row.get("project_key") or "UNKNOWN")
+                    pkey = _safe_partition_key(row.get("project_key"))
                     by_proj.setdefault(pkey, []).append(row)
                 written = 0
                 for pkey, rows in by_proj.items():
@@ -174,6 +247,7 @@ class S3ParquetDestination:
 
     def finalize(self) -> None:
         """Compact staged local chunks with remote S3 Parquet targets once per entity/partition."""
+        ids_by_issue_obj: dict[str, set[str]] = {}
         try:
             for rel_target, (pk, chunk_paths) in self._staged_targets.items():
                 obj_path = self._object_path(rel_target)
@@ -184,7 +258,11 @@ class S3ParquetDestination:
                 merged = merge_arrow_tables(existing_table, incoming_rows, pk)
                 if merged is not None:
                     self._write_remote_parquet(obj_path, merged)
+                if self.partition_issues_by_project and rel_target.startswith("issues/project="):
+                    ids_by_issue_obj[obj_path] = {
+                        str(r.get("issue_id") or "") for r in incoming_rows if r.get("issue_id")
+                    }
+            if self.partition_issues_by_project and ids_by_issue_obj:
+                self._prune_moved_issues_from_other_partitions(ids_by_issue_obj)
         finally:
-            self._staged_targets.clear()
-            if self._staging_dir.exists():
-                shutil.rmtree(self._staging_dir, ignore_errors=True)
+            self.close()

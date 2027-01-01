@@ -1,4 +1,5 @@
 -- JiraPipe Analytics Starter Pack: Sprint Velocity, Completion Rate & Logged Hours
+-- Note: issues.sprint_id represents each issue's active or latest assigned sprint.
 
 WITH worklog_totals AS (
     SELECT
@@ -15,8 +16,13 @@ SELECT
     s.end_date,
     s.complete_date,
     COUNT(i.issue_id) AS total_issues,
-    SUM(CASE WHEN LOWER(COALESCE(i.status_category, '')) = 'done' THEN 1 ELSE 0 END) AS completed_issues,
-    SUM(CASE WHEN LOWER(COALESCE(i.status_category, '')) <> 'done' THEN 1 ELSE 0 END) AS carryover_issues,
+    SUM(CASE WHEN i.issue_id IS NOT NULL AND LOWER(COALESCE(i.status_category, '')) = 'done' THEN 1 ELSE 0 END) AS completed_issues,
+    SUM(CASE WHEN i.issue_id IS NOT NULL AND LOWER(COALESCE(i.status_category, '')) <> 'done' THEN 1 ELSE 0 END) AS carryover_issues,
+    ROUND(
+        100.0 * SUM(CASE WHEN i.issue_id IS NOT NULL AND LOWER(COALESCE(i.status_category, '')) = 'done' THEN 1 ELSE 0 END)
+        / NULLIF(COUNT(i.issue_id), 0),
+        2
+    ) AS completion_rate_pct,
     ROUND(COALESCE(SUM(w.logged_hours), 0), 2) AS total_logged_hours
 FROM sprints AS s
 LEFT JOIN issues AS i
