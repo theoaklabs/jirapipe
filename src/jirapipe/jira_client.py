@@ -270,6 +270,10 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
         entry = raw.strip().lower()
         if not entry:
             continue
+        if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in entry):
+            continue
+        if any(ch in entry for ch in ("@", "?", "#", "\\", "%", ";")):
+            continue
         if entry == "*":
             rules.append(_NoProxyRule(wildcard_all=True))
             continue
@@ -332,7 +336,7 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             host_part = h_cand
 
         host_part = host_part.strip().rstrip(".").lower()
-        if not host_part:
+        if not host_part or "*" in host_part:
             continue
         try:
             ip = ipaddress.ip_address(host_part)
@@ -1016,51 +1020,45 @@ class JiraClient:
                 break
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
-            page_ids = [
-                pid
-                for pid in (str(v["id"]).strip() if v.get("id") is not None else "" for v in values)
-                if pid
-            ]
-            idless_vals = [
-                v for v in values if not (str(v["id"]).strip() if v.get("id") is not None else "")
-            ]
-            if page_ids:
-                idless_sig = json.dumps(idless_vals, sort_keys=True, default=str) if idless_vals else None
-                if all(pid in seen_hist_ids for pid in page_ids):
-                    if idless_sig is None or idless_sig in seen_hist_sigs:
-                        print(
-                            f"[JiraPipe] WARNING: Repeated changelog page detected for issue '{issue_key}'; stopping sub-pagination.",
-                            file=sys.stderr,
-                        )
-                        break
-                    seen_hist_sigs.add(idless_sig)
-                    all_histories.extend(idless_vals)
+            page_ids: list[str] = []
+            idless_entries: list[tuple[str, dict[str, Any]]] = []
+            item_occ: dict[str, int] = {}
+            tagged_values: list[tuple[str, str, dict[str, Any]]] = []
+            for v in values:
+                pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                if pid:
+                    page_ids.append(pid)
+                    tagged_values.append(("id", pid, v))
                 else:
-                    include_idless = idless_sig is not None and idless_sig not in seen_hist_sigs
-                    if include_idless and idless_sig is not None:
-                        seen_hist_sigs.add(idless_sig)
-                    fresh_vals: list[dict[str, Any]] = []
-                    for v in values:
-                        pid = str(v["id"]).strip() if v.get("id") is not None else ""
-                        if pid:
-                            if pid in seen_hist_ids:
-                                continue
-                            seen_hist_ids.add(pid)
-                            fresh_vals.append(v)
-                        elif include_idless:
-                            fresh_vals.append(v)
-                    all_histories.extend(fresh_vals)
-            else:
-                if values:
-                    sig = json.dumps(values, sort_keys=True, default=str)
-                    if sig in seen_hist_sigs:
-                        print(
-                            f"[JiraPipe] WARNING: Repeated id-less changelog page detected for issue '{issue_key}'; stopping sub-pagination.",
-                            file=sys.stderr,
-                        )
-                        break
-                    seen_hist_sigs.add(sig)
-                all_histories.extend(values)
+                    s_item = json.dumps(v, sort_keys=True, default=str)
+                    occ = item_occ.get(s_item, 0)
+                    item_occ[s_item] = occ + 1
+                    sig_key = f"{occ}:{s_item}"
+                    idless_entries.append((sig_key, v))
+                    tagged_values.append(("sig", sig_key, v))
+            if tagged_values:
+                all_ids_seen = all(pid in seen_hist_ids for pid in page_ids)
+                all_sigs_seen = all(sk in seen_hist_sigs for sk, _ in idless_entries)
+                if all_ids_seen and all_sigs_seen:
+                    label = "Repeated changelog page" if page_ids else "Repeated id-less changelog page"
+                    print(
+                        f"[JiraPipe] WARNING: {label} detected for issue '{issue_key}'; stopping sub-pagination.",
+                        file=sys.stderr,
+                    )
+                    break
+                fresh_vals: list[dict[str, Any]] = []
+                for kind, key, v in tagged_values:
+                    if kind == "id":
+                        if key in seen_hist_ids:
+                            continue
+                        seen_hist_ids.add(key)
+                        fresh_vals.append(v)
+                    else:
+                        if key in seen_hist_sigs:
+                            continue
+                        seen_hist_sigs.add(key)
+                        fresh_vals.append(v)
+                all_histories.extend(fresh_vals)
             if "total" in data and data.get("total") is not None:
                 total = _parse_int(data.get("total"), expected_total or len(all_histories))
             elif expected_total > len(all_histories):
@@ -1126,51 +1124,45 @@ class JiraClient:
                 break
             raw_vals = data.get("worklogs")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
-            page_ids = [
-                pid
-                for pid in (str(v["id"]).strip() if v.get("id") is not None else "" for v in values)
-                if pid
-            ]
-            idless_vals = [
-                v for v in values if not (str(v["id"]).strip() if v.get("id") is not None else "")
-            ]
-            if page_ids:
-                idless_sig = json.dumps(idless_vals, sort_keys=True, default=str) if idless_vals else None
-                if all(pid in seen_wl_ids for pid in page_ids):
-                    if idless_sig is None or idless_sig in seen_wl_sigs:
-                        print(
-                            f"[JiraPipe] WARNING: Repeated worklog page detected for issue '{issue_key}'; stopping sub-pagination.",
-                            file=sys.stderr,
-                        )
-                        break
-                    seen_wl_sigs.add(idless_sig)
-                    all_worklogs.extend(idless_vals)
+            page_ids: list[str] = []
+            idless_entries: list[tuple[str, dict[str, Any]]] = []
+            item_occ: dict[str, int] = {}
+            tagged_values: list[tuple[str, str, dict[str, Any]]] = []
+            for v in values:
+                pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                if pid:
+                    page_ids.append(pid)
+                    tagged_values.append(("id", pid, v))
                 else:
-                    include_idless = idless_sig is not None and idless_sig not in seen_wl_sigs
-                    if include_idless and idless_sig is not None:
-                        seen_wl_sigs.add(idless_sig)
-                    fresh_vals: list[dict[str, Any]] = []
-                    for v in values:
-                        pid = str(v["id"]).strip() if v.get("id") is not None else ""
-                        if pid:
-                            if pid in seen_wl_ids:
-                                continue
-                            seen_wl_ids.add(pid)
-                            fresh_vals.append(v)
-                        elif include_idless:
-                            fresh_vals.append(v)
-                    all_worklogs.extend(fresh_vals)
-            else:
-                if values:
-                    sig = json.dumps(values, sort_keys=True, default=str)
-                    if sig in seen_wl_sigs:
-                        print(
-                            f"[JiraPipe] WARNING: Repeated id-less worklog page detected for issue '{issue_key}'; stopping sub-pagination.",
-                            file=sys.stderr,
-                        )
-                        break
-                    seen_wl_sigs.add(sig)
-                all_worklogs.extend(values)
+                    s_item = json.dumps(v, sort_keys=True, default=str)
+                    occ = item_occ.get(s_item, 0)
+                    item_occ[s_item] = occ + 1
+                    sig_key = f"{occ}:{s_item}"
+                    idless_entries.append((sig_key, v))
+                    tagged_values.append(("sig", sig_key, v))
+            if tagged_values:
+                all_ids_seen = all(pid in seen_wl_ids for pid in page_ids)
+                all_sigs_seen = all(sk in seen_wl_sigs for sk, _ in idless_entries)
+                if all_ids_seen and all_sigs_seen:
+                    label = "Repeated worklog page" if page_ids else "Repeated id-less worklog page"
+                    print(
+                        f"[JiraPipe] WARNING: {label} detected for issue '{issue_key}'; stopping sub-pagination.",
+                        file=sys.stderr,
+                    )
+                    break
+                fresh_vals: list[dict[str, Any]] = []
+                for kind, key, v in tagged_values:
+                    if kind == "id":
+                        if key in seen_wl_ids:
+                            continue
+                        seen_wl_ids.add(key)
+                        fresh_vals.append(v)
+                    else:
+                        if key in seen_wl_sigs:
+                            continue
+                        seen_wl_sigs.add(key)
+                        fresh_vals.append(v)
+                all_worklogs.extend(fresh_vals)
             if "total" in data and data.get("total") is not None:
                 total = _parse_int(data.get("total"), expected_total or len(all_worklogs))
             elif expected_total > len(all_worklogs):
@@ -1285,6 +1277,12 @@ class JiraClient:
                 )
                 return None
             raw_vals = data.get("values")
+            if raw_vals is not None and not isinstance(raw_vals, list):
+                print(
+                    "[JiraPipe] WARNING: Non-list JSM service desk 'values'; falling back to per-issue SLA probes.",
+                    file=sys.stderr,
+                )
+                return None
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             page_sig = tuple(
                 str(sd.get("id") if sd.get("id") is not None else sd.get("projectKey") or "") for sd in values

@@ -18,14 +18,17 @@ from jirapipe.destinations.parquet import (
     _extract_pk_ci,
     _strip_trailing_zeros_exact,
 )
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
 
 _BQ_INT64_MIN = -(1 << 63)
 _BQ_INT64_MAX = (1 << 63) - 1
 _BQ_BIGNUMERIC_MAX = Decimal(
     "578960446186580977117854925043439539266.34992332820282019728792003956564819967"
 )
-_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*([0-9]+)\Z", re.ASCII)
+_BQ_BIGNUMERIC_MIN = Decimal(
+    "-578960446186580977117854925043439539266.34992332820282019728792003956564819968"
+)
+_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
 _BQ_TYPE_ALIASES: dict[str, str] = {
     "FLOAT": "FLOAT64",
     "BOOLEAN": "BOOL",
@@ -40,14 +43,20 @@ def _parse_strict_int_str(raw: str, min_v: int, max_v: int) -> int | None:
     m = _STRICT_INT_STR_RE.match(s_val)
     if not m:
         return None
-    sign, digits = m.group(1), m.group(2)
+    sign, digits = m.group(1), m.group(2).lstrip("0") or "0"
     if len(digits) > 45:
         return None
     iv = int(sign + digits)
     return iv if (min_v <= iv <= max_v) else None
 
 
-def _serialize_bq_numeric(val: Any, ftype: str) -> str | None:
+def _serialize_bq_numeric(
+    val: Any,
+    ftype: str,
+    *,
+    precision: int | None = None,
+    scale: int | None = None,
+) -> str | None:
     if isinstance(val, bool):
         return None
     if isinstance(val, int):
@@ -62,7 +71,7 @@ def _serialize_bq_numeric(val: Any, ftype: str) -> str | None:
         d = val
     elif isinstance(val, str):
         s_val = val.strip()
-        if not s_val or len(s_val) > 100:
+        if not s_val or len(s_val) > 100 or "_" in s_val:
             return None
         try:
             d = Decimal(s_val)
@@ -70,7 +79,7 @@ def _serialize_bq_numeric(val: Any, ftype: str) -> str | None:
             return None
     else:
         s_val = str(val).strip()
-        if not s_val or len(s_val) > 100:
+        if not s_val or len(s_val) > 100 or "_" in s_val:
             return None
         try:
             d = Decimal(s_val)
@@ -82,15 +91,22 @@ def _serialize_bq_numeric(val: Any, ftype: str) -> str | None:
         return "0"
     max_adj = 28 if ftype == "NUMERIC" else 38
     max_scale = 9 if ftype == "NUMERIC" else 38
+    eff_scale = max_scale
+    if isinstance(precision, int) and not isinstance(precision, bool) and precision > 0:
+        p_scale = scale if (isinstance(scale, int) and not isinstance(scale, bool) and scale >= 0) else 0
+        if p_scale > precision or p_scale > max_scale:
+            return None
+        max_adj = min(max_adj, precision - p_scale - 1)
+        eff_scale = p_scale
     adj = d.adjusted()
-    if adj > max_adj or adj < -max_scale:
+    if adj > max_adj or adj < -eff_scale:
         return None
     exp = d.as_tuple().exponent
-    dn = _strip_trailing_zeros_exact(d) if (isinstance(exp, int) and exp < -max_scale) else d
+    dn = _strip_trailing_zeros_exact(d) if (isinstance(exp, int) and exp < -eff_scale) else d
     nexp = dn.as_tuple().exponent
-    if not isinstance(nexp, int) or nexp < -max_scale:
+    if not isinstance(nexp, int) or nexp < -eff_scale:
         return None
-    if ftype == "BIGNUMERIC" and dn.copy_abs() > _BQ_BIGNUMERIC_MAX:
+    if ftype == "BIGNUMERIC" and (dn > _BQ_BIGNUMERIC_MAX or dn < _BQ_BIGNUMERIC_MIN):
         return None
     return format(dn, "f")
 
@@ -282,11 +298,11 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
             elif isinstance(val, (bytes, bytearray)):
                 out[sf.name] = _encode_bytes_for_text(bytes(val))
             else:
-                out[sf.name] = str(val).replace("\x00", "")
+                out[sf.name] = _clean_json_str(val if isinstance(val, str) else str(val))
         elif ftype == "BYTES":
             import base64
 
-            raw_b = bytes(val) if isinstance(val, (bytes, bytearray)) else str(val).encode("utf-8")
+            raw_b = bytes(val) if isinstance(val, (bytes, bytearray)) else str(val).encode("utf-8", "replace")
             out[sf.name] = base64.b64encode(raw_b).decode("ascii")
         elif ftype == "TIMESTAMP":
             if isinstance(val, datetime):
@@ -310,7 +326,12 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 else:
                     out[sf.name] = None
         elif ftype in {"NUMERIC", "BIGNUMERIC"}:
-            out[sf.name] = _serialize_bq_numeric(val, ftype)
+            out[sf.name] = _serialize_bq_numeric(
+                val,
+                ftype,
+                precision=getattr(sf, "precision", None),
+                scale=getattr(sf, "scale", None),
+            )
         elif ftype == "FLOAT64":
             if isinstance(val, bool):
                 out[sf.name] = None

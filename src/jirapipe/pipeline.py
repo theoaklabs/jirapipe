@@ -362,9 +362,9 @@ def run_sync(
             sla_keys: list[str] = []
             for entry in entries:
                 issue = entry["issue"]
-                key = str(issue.get("key") or "").strip()
+                key = str(issue.get("key") or "").replace("\x00", "").strip()
                 proj_obj = (issue.get("fields") or {}).get("project")
-                pkey = str((proj_obj if isinstance(proj_obj, dict) else {}).get("key") or "").upper()
+                pkey = str((proj_obj if isinstance(proj_obj, dict) else {}).get("key") or "").replace("\x00", "").strip().upper()
                 if not key:
                     continue
                 if jsm_project_keys is not None and pkey and pkey not in jsm_project_keys:
@@ -375,7 +375,7 @@ def run_sync(
             if sla_keys:
                 slas_by_key = client.get_jsm_slas_batch(sla_keys, max_workers=sla_workers)
                 for entry in entries:
-                    k = str(entry["issue"].get("key") or "").strip()
+                    k = str(entry["issue"].get("key") or "").replace("\x00", "").strip()
                     entry["slas"] = slas_by_key.get(k, [])
 
         batch = transform_issue_batch(
@@ -413,9 +413,9 @@ def run_sync(
 
     for issue in client.iter_issues_jql(jql, expand_changelog=want_history, page_size=min(100, batch_size)):
         raw_id = issue.get("id")
-        clean_id = str(raw_id).strip() if raw_id is not None else ""
+        clean_id = str(raw_id).replace("\x00", "").strip() if raw_id is not None else ""
         raw_key = issue.get("key")
-        clean_key = str(raw_key).strip() if raw_key is not None else ""
+        clean_key = str(raw_key).replace("\x00", "").strip() if raw_key is not None else ""
         issue_id_str = clean_id if clean_id else clean_key
         if entitlements.max_issues is not None:
             if has_id_tracker:

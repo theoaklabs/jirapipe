@@ -117,7 +117,7 @@ def _extract_host(site_url: str | None) -> str:
     raw = site_url.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
         return ""
-    if any(ch in raw for ch in ("\\", "%", ";")):
+    if any(ch in raw for ch in ("\\", "%", ";", "@", "?", "#")):
         return ""
     has_scheme = "://" in raw
     parsed = urlparse(raw if has_scheme else f"https://{raw}")

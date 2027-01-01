@@ -62,7 +62,7 @@ def _strip_nul(val: Any) -> Any:
     if val is None:
         return None
     if isinstance(val, str):
-        return val.replace("\x00", "")
+        return _clean_json_str(val)
     return val
 
 
@@ -105,7 +105,9 @@ def _safe_json_dumps(val: Any, **kwargs: Any) -> str:
 def _hash_pii(val: str | None, salt: str) -> str | None:
     if val is None or val == "":
         return val
-    digest = hashlib.sha256(f"{salt}:{val}".encode("utf-8")).hexdigest()[:16]
+    clean_salt = _clean_json_str(salt)
+    clean_val = _clean_json_str(val)
+    digest = hashlib.sha256(f"{clean_salt}:{clean_val}".encode("utf-8", "replace")).hexdigest()[:16]
     return f"pii_{digest}"
 
 
@@ -123,7 +125,7 @@ def _contains_adf_doc(val: Any, _depth: int = 0, _max_depth: int = 64) -> bool:
         if val.get("type") == "doc" and "content" in val:
             return True
         return any(_contains_adf_doc(v, _depth=_depth + 1, _max_depth=_max_depth) for v in val.values())
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple)):
         return any(_contains_adf_doc(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val)
     return False
 
@@ -203,7 +205,7 @@ def _redact_nested_pii(val: Any, salt: str, _depth: int = 0, _max_depth: int = 6
             else:
                 out[k] = _redact_nested_pii(v, salt, _depth=_depth + 1, _max_depth=_max_depth)
         return out
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple)):
         return [_redact_nested_pii(item, salt, _depth=_depth + 1, _max_depth=_max_depth) for item in val]
     if isinstance(val, str) and "accountid=" in val.lower():
         return _redact_url_account_id(val.replace("\x00", ""), salt)
@@ -320,12 +322,15 @@ def extract_adf_text(
     if node is None:
         return None
     if isinstance(node, str):
-        cleaned = node.replace("\x00", "")
+        cleaned = _clean_json_str(node)
         if pii_salt and "accountid=" in cleaned.lower():
             return _redact_url_account_id(cleaned, pii_salt)
         return cleaned
-    if not isinstance(node, dict):
-        return str(node).replace("\x00", "")
+    if not isinstance(node, (dict, list, tuple)):
+        cleaned_fb = _clean_json_str(str(node))
+        if pii_salt and "accountid=" in cleaned_fb.lower():
+            return _redact_url_account_id(cleaned_fb, pii_salt)
+        return cleaned_fb
 
     parts: list[str] = []
 
@@ -505,7 +510,7 @@ def _normalize_customfield_raw(
             if pii_salt
             else value
         )
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         if not value:
             return None
         return [
@@ -663,14 +668,16 @@ def reconstruct_field_history(
         raw_items = hist.get("items")
         items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
         for idx, item in enumerate(items):
-            field_id = _strip_nul(str(item.get("fieldId") or item.get("field") or f"unknown_{idx}"))
-            field_name = _strip_nul(str(item.get("field") or field_id))
+            raw_fid = str(_strip_nul(str(item.get("fieldId")))).strip() if item.get("fieldId") is not None else ""
+            raw_fname = str(_strip_nul(str(item.get("field")))).strip() if item.get("field") is not None else ""
+            has_field_id = bool(raw_fid)
+            field_id = raw_fid or raw_fname or f"unknown_{idx}"
+            field_name = raw_fname or field_id
             from_val = _strip_nul(str(item.get("from"))) if item.get("from") is not None else None
             from_str = _strip_nul(str(item.get("fromString"))) if item.get("fromString") is not None else None
             to_val = _strip_nul(str(item.get("to"))) if item.get("to") is not None else None
             to_str = _strip_nul(str(item.get("toString"))) if item.get("toString") is not None else None
 
-            has_field_id = bool(item.get("fieldId"))
             canon_fid = _canonical_core_field(field_id)
             if canon_fid not in earliest_by_canon:
                 earliest_by_canon[canon_fid] = {
@@ -906,7 +913,9 @@ def transform_issue_batch(
             for sp in sprint_list:
                 if not isinstance(sp, dict) or sp.get("id") is None:
                     continue
-                sp_id = _strip_nul(str(sp["id"]))
+                sp_id = str(_strip_nul(str(sp["id"]))).strip()
+                if not sp_id:
+                    continue
                 sprint_ids.append(sp_id)
                 if sp.get("state") == "active":
                     active_sprint_id = sp_id

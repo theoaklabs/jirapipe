@@ -18,7 +18,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from jirapipe.transform import SyncBatch, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
 
 TABLE_PKS: dict[str, str] = {
     "issues": "issue_id",
@@ -177,9 +177,9 @@ def _stringify_value(val: Any) -> str | None:
         return val.isoformat()
     if isinstance(val, (bytes, bytearray)):
         return _encode_bytes_for_text(bytes(val))
-    if isinstance(val, (list, dict)):
+    if isinstance(val, (list, dict, tuple)):
         return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
-    return str(val)
+    return _clean_json_str(val if isinstance(val, str) else str(val))
 
 
 def rows_to_aligned_arrow_table(
@@ -259,6 +259,8 @@ def rows_to_aligned_arrow_table(
                 out_row[col] = _stringify_value(val)
             elif isinstance(val, datetime):
                 out_row[col] = _normalize_utc(val)
+            elif isinstance(val, str):
+                out_row[col] = _clean_json_str(val)
             else:
                 out_row[col] = val
         normalized_rows.append(out_row)

@@ -64,7 +64,7 @@ def _normalize_site_host(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in cleaned):
         raise ValueError(f"Invalid site hostname '{raw}'.")
-    if any(ch in cleaned for ch in ("\\", "%", ";")):
+    if any(ch in cleaned for ch in ("\\", "%", ";", "@", "?", "#")):
         raise ValueError(f"Invalid characters in site hostname '{raw}'.")
     has_scheme = "://" in cleaned
     parsed = urlparse(cleaned if has_scheme else f"https://{cleaned}")

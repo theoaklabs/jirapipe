@@ -27,8 +27,8 @@ _PEM_BLOCK_RE = re.compile(
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
-        ((?:\\*["'])?Authorization(?:\\*["'])?\s*:\s*(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey)(?:\s+|:\s*)(?:\\*["'])?)((?:\\(?!["'])|[A-Za-z0-9._~+/=%:;-]){4,})
-      | (Bearer(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
+        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey)(?:[ \t]+|:[ \t]*)(?:\\*["'])?)((?:\\(?!["'])|[A-Za-z0-9._~+/=%:;-]){4,})
+      | (Bearer(?:[ \t]+|:[ \t]*)(?:\\*["'])?)((?:\\(?!["'])|[A-Za-z0-9._~+/=%:;-]){4,})
       | (Basic(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
     )"""
 )
@@ -41,15 +41,15 @@ _NUMERIC_PASSWORD_RE = re.compile(
     r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
     re.IGNORECASE,
 )
-_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"\s*:\s*\1"', re.IGNORECASE)
+_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:(?:[0-9A-Za-z_.:T+-]+[ \t]+){0,3}[A-Za-z_][A-Za-z0-9_.-]*:[ \t]+)|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:(?:[0-9A-Za-z_.:T+\[\]-]+[ \t]+){0,5}[A-Za-z_][A-Za-z0-9_.-]*:[ \t]+)|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_PASSWORD_RE = re.compile(
     r"""(?i)([\{,][ \t]*["']?(?:password|bearer)["']?[ \t]*:[ \t]*)(?:"(?:[^"\\]|\\.)*"|'(?:''|[^'])*'|[^,\}\r\n]+)"""
 )
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
-_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)+")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -93,6 +93,10 @@ def _is_closing_escaped_quote(bs_count: int, open_bs: int) -> bool:
     return bs_count == open_bs
 
 
+def _is_valid_port(s: str) -> bool:
+    return 1 <= len(s) <= 5 and s.isascii() and s.isdigit() and 1 <= int(s) <= 65535
+
+
 def _looks_like_real_host(seg: str) -> bool:
     if not seg or any(ch.isspace() or ch in "'\"\\/" for ch in seg):
         return False
@@ -101,7 +105,7 @@ def _looks_like_real_host(seg: str) -> bool:
         if end_b == -1:
             return False
         rest = seg[end_b + 1 :]
-        if rest and not (rest.startswith(":") and rest[1:].isdigit() and 1 <= int(rest[1:]) <= 65535):
+        if rest and not (rest.startswith(":") and _is_valid_port(rest[1:])):
             return False
         return ":" in seg[1:end_b]
     host = seg
@@ -110,7 +114,7 @@ def _looks_like_real_host(seg: str) -> bool:
         if seg.count(":") != 1:
             return False
         h, p = seg.split(":", 1)
-        if not p.isdigit() or not (1 <= int(p) <= 65535):
+        if not _is_valid_port(p):
             return False
         host = h
         has_port = True
@@ -130,42 +134,95 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
     colon = text.find(":", auth_start, end)
     if colon == -1 or any(bad in text[auth_start:colon] for bad in ("/", "?", "#", "'", '"', "@", "[")):
         return None
-    ats: list[int] = []
-    search_pos = colon + 1
-    while search_pos < end:
-        idx = text.find("@", search_pos, end)
-        if idx == -1:
-            break
-        ats.append(idx)
-        search_pos = idx + 1
-    if not ats:
+    # Single O(n) reverse scan computing earliest delimiter (/, ?, #) after each '@'
+    ats_rev: list[int] = []
+    delims_rev: list[int] = []
+    nearest_delim = end
+    for i in range(end - 1, colon, -1):
+        ch = text[i]
+        if ch in "/?#":
+            nearest_delim = i
+        elif ch == "@":
+            ats_rev.append(i)
+            delims_rev.append(nearest_delim)
+    if not ats_rev:
         return None
+    ats = ats_rev[::-1]
+    at_delims = delims_rev[::-1]
     if len(ats) == 1:
         return (colon + 1, ats[0]) if colon + 1 < ats[0] else None
 
-    def _host_seg(at_pos: int) -> tuple[int, str]:
-        d = end
-        for delim in ("/", "?", "#"):
-            p = text.find(delim, at_pos + 1, d)
-            if p != -1:
-                d = p
-        return d, text[at_pos + 1 : d]
+    # Track whether a ?, #, or / precedes each '@' after the first '@'
+    has_delim_before: list[bool] = [False] * len(ats)
+    has_qf_before: list[bool] = [False] * len(ats)
+    seen_delim = False
+    seen_qf = False
+    prev_pos = ats[0]
+    for i in range(1, len(ats)):
+        cur_pos = ats[i]
+        # O(n) amortized across all gaps between consecutive '@'
+        for j in range(prev_pos + 1, cur_pos):
+            ch = text[j]
+            if ch in "/?#":
+                seen_delim = True
+                if ch in "?#":
+                    seen_qf = True
+        has_delim_before[i] = seen_delim
+        has_qf_before[i] = seen_qf
+        prev_pos = cur_pos
+
+    m = len(ats)
+    is_real: list[bool] = [False] * m
+    is_strong: list[bool] = [False] * m
+    is_path_at_prefix: list[bool] = [False] * m
+    clean_segs: list[str] = [""] * m
+    for i in range(m):
+        at_pos = ats[i]
+        if i < m - 1 and at_delims[i] >= ats[i + 1]:
+            # Immediately followed by another '@' before any delimiter; cannot be a host
+            continue
+        d = at_delims[i]
+        clean_seg = text[at_pos + 1 : d].rstrip(")>],;\"'\\}")
+        clean_segs[i] = clean_seg
+        is_path_at_prefix[i] = at_pos > colon + 1 and text[at_pos - 1] == "/"
+        real = _looks_like_real_host(clean_seg)
+        is_real[i] = real
+        has_path_after = d < end and text[d] == "/"
+        has_port_after = (":" in clean_seg and not clean_seg.startswith("[")) or (
+            clean_seg.startswith("[") and "]:" in clean_seg
+        )
+        if real and not is_path_at_prefix[i] and (has_path_after or has_port_after or not has_qf_before[i]):
+            is_strong[i] = True
+
+    has_later_strong: list[bool] = [False] * m
+    seen_strong = False
+    for i in range(m - 1, -1, -1):
+        has_later_strong[i] = seen_strong
+        if is_strong[i]:
+            seen_strong = True
 
     chosen_at = ats[0]
-    for i, at_pos in enumerate(ats):
-        d, seg = _host_seg(at_pos)
-        if d >= ats[-1]:
-            if _looks_like_real_host(seg) or not any(ch in text[ats[0] : ats[-1]] for ch in ("/", "?", "#")):
+    for i in range(m):
+        at_pos = ats[i]
+        if i < m - 1 and at_delims[i] >= ats[i + 1]:
+            continue
+        d = at_delims[i]
+        if i == m - 1:
+            clean_seg = clean_segs[i]
+            dotless_host_ok = (
+                bool(clean_seg)
+                and not is_path_at_prefix[i]
+                and d < end
+                and text[d] == "/"
+                and all(c.isalnum() or c == "-" for c in clean_seg)
+            )
+            if is_real[i] or dotless_host_ok or not has_delim_before[i]:
                 chosen_at = ats[-1]
             break
-        if _looks_like_real_host(seg):
-            if d < end and text[d] in ("?", "#"):
+        if is_real[i]:
+            if not has_later_strong[i]:
                 chosen_at = at_pos
                 break
-            if any(_looks_like_real_host(_host_seg(later)[1]) for later in ats[i + 1 :]):
-                continue
-            chosen_at = at_pos
-            break
     if colon + 1 >= chosen_at:
         return None
     return (colon + 1, chosen_at)
@@ -197,32 +254,42 @@ def _redact_uri_passwords(text: str) -> str:
             continue
         auth_start = sep + 3
         open_q = text[s - 1] if (s > 0 and text[s - 1] in ('"', "'")) else ""
-        # Find boundary of this URI token, backing up before a consecutive embedded URI scheme
-        next_sep = text.find("://", auth_start)
-        if next_sep != -1:
+        # Find boundary of this URI token, ignoring literal '://' inside userinfo passwords
+        scan_from = auth_start
+        end = n
+        while True:
+            next_sep = text.find("://", scan_from)
+            if next_sep == -1:
+                break
             ns = next_sep
             while ns > auth_start and (text[ns - 1].isalnum() or text[ns - 1] in "+.-"):
                 ns -= 1
+            if ns == auth_start or (ns > auth_start and text[ns - 1] == ":"):
+                # Literal '://' right after user: (e.g., user:p://w@host) - keep scanning past it
+                scan_from = next_sep + 3
+                continue
             if ns > auth_start and ns < next_sep and text[ns].isascii() and text[ns].isalpha():
+                if text[ns - 1] in " \t\r\n\v\f,;=?&#()<>\"'":
+                    end = ns
+                    break
+                # Embedded scheme with no separator (e.g. a.com/xhttps:// or fallback=https://)
                 end = ns
-            else:
-                end = next_sep
-        else:
-            end = n
+                break
+            end = next_sep
+            break
         i = auth_start
         while i < end:
             ch = text[i]
             if ch in " \t\r\n\v\f":
                 end = i
                 break
-            if (
-                open_q
-                and ch == open_q
-                and (i == auth_start or text[i - 1] != "\\")
-                and (i + 1 >= end or text[i + 1] in " \t\r\n\v\f,;)}]>")
-            ):
-                end = i
-                break
+            if open_q and ch == open_q and (i == auth_start or text[i - 1] != "\\"):
+                if i + 1 >= end or text[i + 1] in " \t\r\n\v\f;)}]>":
+                    end = i
+                    break
+                if text[i + 1] == "," and (i + 2 >= end or text[i + 2] in " \t\r\n\v\f\"'{}[]"):
+                    end = i
+                    break
             i += 1
         span = _find_uri_password_span(text, auth_start, end)
         if span is not None:
@@ -262,7 +329,7 @@ def _redact_escaped_json_password(text: str) -> str:
         if m is None:
             out.append(text[pos:])
             break
-        open_bs = len(m.group(1))
+        open_bs = len(m.group(3))
         out.append(text[pos : m.end()])
         i = m.end()
         closed = False
@@ -273,12 +340,19 @@ def _redact_escaped_json_password(text: str) -> str:
                     i += 1
                 bs_count = i - bs_start
                 if i < n and text[i] == '"':
-                    if _is_closing_escaped_quote(bs_count, open_bs):
+                    if (open_bs == 0 and bs_count % 2 == 0) or (
+                        open_bs > 0 and _is_closing_escaped_quote(bs_count, open_bs)
+                    ):
                         out.append("***" + ("\\" * open_bs) + '"')
                         i += 1
                         closed = True
                         break
                     i += 1
+            elif open_bs == 0 and text[i] == '"':
+                out.append('***"')
+                i += 1
+                closed = True
+                break
             else:
                 i += 1
         if not closed:
@@ -313,10 +387,14 @@ def _redact_yaml_passwords(text: str) -> str:
             val_no_comment = val[: val.index(" #")]
         else:
             val_no_comment = val
-        # Empty inline value (including comment-only): redact indented scalars or same-indent sequence items
-        if not val_no_comment.strip():
+        # Empty inline value (including comment-only or standalone tag/anchor): redact next-line scalar(s)
+        val_untagged = _strip_yaml_tag_anchor(val_no_comment.lstrip(" \t"))
+        if not val_no_comment.strip() or not val_untagged.strip():
             is_list_item_key = prefix.lstrip(" \t").startswith("- ")
-            out.append(line)
+            if not val_no_comment.strip():
+                out.append(line)
+            else:
+                out.append(f"{prefix}***{eol}")
             i += 1
             open_q = ""
             while i < len(lines):

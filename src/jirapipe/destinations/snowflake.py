@@ -18,12 +18,12 @@ from jirapipe.destinations.parquet import (
     _extract_pk_ci,
     _strip_trailing_zeros_exact,
 )
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
 
 _SF_INT_MAX = 10**38 - 1
 _SF_INT_MIN = -_SF_INT_MAX
 _SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z")
-_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*([0-9]+)\Z", re.ASCII)
+_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
 _SF_TYPE_ALIASES: dict[str, str] = {
     "TEXT": "VARCHAR",
     "FLOAT": "DOUBLE",
@@ -37,7 +37,7 @@ def _parse_strict_sf_int_str(raw: str) -> int | None:
     m = _STRICT_INT_STR_RE.match(s_val)
     if not m:
         return None
-    sign, digits = m.group(1), m.group(2)
+    sign, digits = m.group(1), m.group(2).lstrip("0") or "0"
     if len(digits) > 45:
         return None
     iv = int(sign + digits)
@@ -59,7 +59,7 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
         d = val
     elif isinstance(val, str):
         s_val = val.strip()
-        if not s_val or len(s_val) > 100:
+        if not s_val or len(s_val) > 100 or "_" in s_val:
             return None
         try:
             d = Decimal(s_val)
@@ -67,7 +67,7 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
             return None
     else:
         s_val = str(val).strip()
-        if not s_val or len(s_val) > 100:
+        if not s_val or len(s_val) > 100 or "_" in s_val:
             return None
         try:
             d = Decimal(s_val)
@@ -343,7 +343,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
     if isinstance(val, (bytes, bytearray)):
         return _encode_bytes_for_text(bytes(val))
-    return (val if isinstance(val, str) else str(val)).replace("\x00", "")
+    return _clean_json_str(val if isinstance(val, str) else str(val))
 
 
 class SnowflakeDestination:

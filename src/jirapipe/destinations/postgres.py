@@ -13,7 +13,7 @@ import psycopg
 from psycopg import sql
 
 from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps
+from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _safe_json_dumps
 
 _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _PG_BIGINT_MIN = -(1 << 63)
@@ -618,7 +618,7 @@ class PostgresDestination:
                     elif pg_type in _TEXT_PG_TYPES and isinstance(val, (bytes, bytearray)):
                         val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES:
-                        val = (val if isinstance(val, str) else str(val)).replace("\x00", "")
+                        val = _clean_json_str(val if isinstance(val, str) else str(val))
                 tup.append(val)
             values.append(tuple(tup))
 
