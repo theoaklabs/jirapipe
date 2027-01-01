@@ -47,6 +47,8 @@ def _parse_strict_sf_int_str(raw: str) -> int | None:
 def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
     if isinstance(val, bool) or not (1 <= p <= 38) or not (0 <= s <= p):
         return None
+    if isinstance(val, (bool, bytes, bytearray)):
+        return None
     if isinstance(val, int):
         if val.bit_length() > 130:
             return None
@@ -59,7 +61,7 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
         d = val
     elif isinstance(val, str):
         s_val = val.strip()
-        if not s_val or len(s_val) > 100 or "_" in s_val:
+        if not s_val or len(s_val) > 100 or "_" in s_val or not s_val.isascii():
             return None
         try:
             d = Decimal(s_val)
@@ -67,7 +69,7 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
             return None
     else:
         s_val = str(val).strip()
-        if not s_val or len(s_val) > 100 or "_" in s_val:
+        if not s_val or len(s_val) > 100 or "_" in s_val or not s_val.isascii():
             return None
         try:
             d = Decimal(s_val)
@@ -290,7 +292,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         s = int(num_match.group(2)) if num_match.group(2) is not None else 0
         return _serialize_sf_number(val, p, s)
     if norm_type in {"BIGINT", "INT", "INTEGER"}:
-        if isinstance(val, bool):
+        if isinstance(val, (bool, bytes, bytearray)):
             return None
         if isinstance(val, float):
             if math.isfinite(val) and val.is_integer():

@@ -60,7 +60,7 @@ def _prepare_pg_json_value(val: Any) -> str:
     return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
 
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
-_TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING"})
+_TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING", "CHARACTER"})
 _EXPECTED_PG_TYPE_FAMILIES: dict[str, frozenset[str]] = {
     "DOUBLE PRECISION": frozenset({"DOUBLE PRECISION", "NUMERIC"}),
     "BOOLEAN": frozenset({"BOOLEAN"}),
@@ -380,7 +380,7 @@ class PostgresDestination:
                     sql.SQL("SELECT watermark_utc FROM {}._jirapipe_state WHERE source_key = %s").format(
                         sql.Identifier(self.schema)
                     ),
-                    (source_key,),
+                    (_clean_json_str(str(source_key)),),
                 )
                 row = cur.fetchone()
                 if not row or row[0] is None:
@@ -400,7 +400,8 @@ class PostgresDestination:
     ) -> None:
         now = datetime.now(timezone.utc)
         meta = metadata or {}
-        tier = str(meta["tier"]) if meta.get("tier") is not None else None
+        clean_source_key = _clean_json_str(str(source_key))
+        tier = _clean_json_str(str(meta["tier"])) if meta.get("tier") is not None else None
         is_partial = bool(meta.get("is_partial", False))
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
@@ -415,7 +416,7 @@ class PostgresDestination:
             raise ValueError(f"since_days {since_days_val} is out of BIGINT range.")
         else:
             since_days = since_days_val
-        site_host = str(meta["site_host"]) if meta.get("site_host") is not None else None
+        site_host = _clean_json_str(str(meta["site_host"])) if meta.get("site_host") is not None else None
         try:
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -435,7 +436,7 @@ class PostgresDestination:
                         """
                     ).format(sql.Identifier(self.schema)),
                     (
-                        source_key,
+                        clean_source_key,
                         _normalize_utc(watermark_utc),
                         now,
                         synced_issues,
@@ -613,12 +614,14 @@ class PostgresDestination:
                         val = None
                     elif pg_type in {"JSON", "JSONB"}:
                         val = _prepare_pg_json_value(val)
-                    elif pg_type in _TEXT_PG_TYPES and isinstance(val, (dict, list)):
+                    elif pg_type in _TEXT_PG_TYPES and isinstance(val, (dict, list, tuple)):
                         val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
                     elif pg_type in _TEXT_PG_TYPES and isinstance(val, (bytes, bytearray)):
                         val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES:
                         val = _clean_json_str(val if isinstance(val, str) else str(val))
+                    elif isinstance(val, str):
+                        val = _clean_json_str(val)
                 tup.append(val)
             values.append(tuple(tup))
 

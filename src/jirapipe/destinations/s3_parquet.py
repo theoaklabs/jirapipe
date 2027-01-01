@@ -31,12 +31,22 @@ _S3_BUCKET_RE = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
 _IPV4_BUCKET_RE = re.compile(r"\A(?:\d{1,3}\.){3}\d{1,3}\Z")
 
 
+def _has_unsafe_uri_char(s: str, *, allow_space: bool = False) -> bool:
+    return any(
+        (not allow_space and ch.isspace())
+        or ord(ch) < 32
+        or (0x7F <= ord(ch) <= 0x9F)
+        or (0xD800 <= ord(ch) <= 0xDFFF)
+        for ch in s
+    )
+
+
 def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     """Parse s3://bucket/optional/prefix into (bucket, prefix_without_leading_or_trailing_slash)."""
     if not isinstance(s3_uri, str):
         raise ValueError("Invalid S3 URI. Expected format: s3://bucket/prefix")
     raw = s3_uri.strip()
-    if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
+    if not raw or _has_unsafe_uri_char(raw, allow_space=False):
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
     if "?" in raw or "#" in raw or "\\" in raw:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain query, fragment, or backslash.")
@@ -63,7 +73,7 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
                 low_c = cand.lower()
                 if "%2f" in low_c or "%5c" in low_c or "\\" in cand:
                     raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe separator.")
-                if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in cand):
+                if _has_unsafe_uri_char(cand, allow_space=True):
                     raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains control characters.")
                 for seg in cand.split("/"):
                     if seg in (".", ".."):
@@ -77,7 +87,7 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
                     raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix is excessively percent-encoded.")
             if cand.lower().find("%2f") != -1 or cand.lower().find("%5c") != -1 or "\\" in cand:
                 raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe separator.")
-            if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in cand):
+            if _has_unsafe_uri_char(cand, allow_space=True):
                 raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains control characters.")
             for seg in cand.split("/"):
                 if seg in (".", ".."):
@@ -109,7 +119,7 @@ class S3ParquetDestination:
                 fs_kwargs["region"] = region
             if endpoint_url:
                 ep = endpoint_url.strip()
-                if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in ep):
+                if _has_unsafe_uri_char(ep, allow_space=False):
                     raise ValueError("S3 endpoint_url must not contain whitespace or control characters.")
                 if any(ch in ep for ch in ("\\", ";", "?", "#")):
                     raise ValueError("S3 endpoint_url must not contain backslash, semicolon, query, or fragment.")
@@ -118,7 +128,7 @@ class S3ParquetDestination:
                     authority = ep.split("/", 1)[0]
                     if ":" in authority and not authority.startswith("["):
                         _, after_colon = authority.split(":", 1)
-                        if not after_colon or not after_colon.isdigit():
+                        if not after_colon or not after_colon.isascii() or not after_colon.isdigit():
                             raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
                 parsed_ep = urlparse(ep if "://" in ep else f"https://{ep}")
                 if (

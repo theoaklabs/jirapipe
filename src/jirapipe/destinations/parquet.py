@@ -53,7 +53,7 @@ _UTC_TZ_ALIASES = frozenset({"UTC", "+00:00", "ETC/UTC", "Z", "GMT", "ETC/GMT", 
 def _pk_str(val: Any) -> str:
     if val is None or isinstance(val, bool):
         return ""
-    s = str(val).replace("\x00", "")
+    s = _clean_json_str(val if isinstance(val, str) else str(val))
     return "" if not s.strip() else s
 
 
@@ -261,6 +261,8 @@ def rows_to_aligned_arrow_table(
                 out_row[col] = _normalize_utc(val)
             elif isinstance(val, str):
                 out_row[col] = _clean_json_str(val)
+            elif _py_val_family(val) == "string":
+                out_row[col] = _clean_json_str(str(val))
             else:
                 out_row[col] = val
         normalized_rows.append(out_row)

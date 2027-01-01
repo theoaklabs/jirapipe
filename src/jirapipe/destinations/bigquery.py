@@ -57,7 +57,7 @@ def _serialize_bq_numeric(
     precision: int | None = None,
     scale: int | None = None,
 ) -> str | None:
-    if isinstance(val, bool):
+    if isinstance(val, (bool, bytes, bytearray)):
         return None
     if isinstance(val, int):
         if val.bit_length() > 260:
@@ -71,7 +71,7 @@ def _serialize_bq_numeric(
         d = val
     elif isinstance(val, str):
         s_val = val.strip()
-        if not s_val or len(s_val) > 100 or "_" in s_val:
+        if not s_val or len(s_val) > 100 or "_" in s_val or not s_val.isascii():
             return None
         try:
             d = Decimal(s_val)
@@ -79,7 +79,7 @@ def _serialize_bq_numeric(
             return None
     else:
         s_val = str(val).strip()
-        if not s_val or len(s_val) > 100 or "_" in s_val:
+        if not s_val or len(s_val) > 100 or "_" in s_val or not s_val.isascii():
             return None
         try:
             d = Decimal(s_val)
@@ -87,17 +87,24 @@ def _serialize_bq_numeric(
             return None
     if not d.is_finite():
         return None
-    if d.is_zero():
-        return "0"
+    max_prec = 38 if ftype == "NUMERIC" else 76
     max_adj = 28 if ftype == "NUMERIC" else 38
     max_scale = 9 if ftype == "NUMERIC" else 38
     eff_scale = max_scale
-    if isinstance(precision, int) and not isinstance(precision, bool) and precision > 0:
-        p_scale = scale if (isinstance(scale, int) and not isinstance(scale, bool) and scale >= 0) else 0
-        if p_scale > precision or p_scale > max_scale:
+    if scale is not None:
+        if isinstance(scale, bool) or not isinstance(scale, int) or scale < 0 or scale > max_scale:
+            return None
+        eff_scale = scale
+    if precision is not None:
+        if isinstance(precision, bool) or not isinstance(precision, int) or precision <= 0 or precision > max_prec:
+            return None
+        p_scale = eff_scale if scale is not None else 0
+        if p_scale > precision:
             return None
         max_adj = min(max_adj, precision - p_scale - 1)
         eff_scale = p_scale
+    if d.is_zero():
+        return "0"
     adj = d.adjusted()
     if adj > max_adj or adj < -eff_scale:
         return None
@@ -333,7 +340,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 scale=getattr(sf, "scale", None),
             )
         elif ftype == "FLOAT64":
-            if isinstance(val, bool):
+            if isinstance(val, (bool, bytes, bytearray)):
                 out[sf.name] = None
             else:
                 try:
@@ -342,7 +349,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 except (TypeError, ValueError, OverflowError):
                     out[sf.name] = None
         elif ftype == "INT64":
-            if isinstance(val, bool):
+            if isinstance(val, (bool, bytes, bytearray)):
                 out[sf.name] = None
             elif isinstance(val, float):
                 if math.isfinite(val) and val.is_integer():
@@ -375,13 +382,15 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                     out[sf.name] = None
             else:
                 out[sf.name] = None
-        elif isinstance(val, (dict, list)):
+        elif isinstance(val, (dict, list, tuple)):
             out[sf.name] = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
         elif isinstance(val, (bytes, bytearray)):
             out[sf.name] = _encode_bytes_for_text(bytes(val))
         else:
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
+            elif isinstance(val, str):
+                out[sf.name] = _clean_json_str(val)
             else:
                 out[sf.name] = val
     return out

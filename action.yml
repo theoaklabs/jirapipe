@@ -359,36 +359,79 @@ runs:
           esac
         fi
 
+        if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "${SSL_CERT_FILE}" ]; then
+          case "${SSL_CERT_FILE}" in
+            /etc/ssl/*|/usr/share/ca-certificates/*) ;;
+            *)
+              CA_ABS="$(realpath "${SSL_CERT_FILE}")"
+              if [[ "${CA_ABS}" == *:* ]]; then
+                gh_error "SSL_CERT_FILE path must not contain ':'"
+                exit 1
+              fi
+              case "${CA_ABS}" in
+                "${WORKSPACE}/"*)
+                  export SSL_CERT_FILE="/data/${CA_ABS#"${WORKSPACE}/"}"
+                  ;;
+                *)
+                  DOCKER_EXTRA_MOUNTS+=(-v "${CA_ABS}:/run/secrets/ssl-cert-file.pem:ro")
+                  export SSL_CERT_FILE="/run/secrets/ssl-cert-file.pem"
+                  ;;
+              esac
+              ;;
+          esac
+        fi
+        if [ -n "${REQUESTS_CA_BUNDLE:-}" ] && [ -f "${REQUESTS_CA_BUNDLE}" ]; then
+          case "${REQUESTS_CA_BUNDLE}" in
+            /etc/ssl/*|/usr/share/ca-certificates/*) ;;
+            *)
+              RCA_ABS="$(realpath "${REQUESTS_CA_BUNDLE}")"
+              if [[ "${RCA_ABS}" == *:* ]]; then
+                gh_error "REQUESTS_CA_BUNDLE path must not contain ':'"
+                exit 1
+              fi
+              case "${RCA_ABS}" in
+                "${WORKSPACE}/"*)
+                  export REQUESTS_CA_BUNDLE="/data/${RCA_ABS#"${WORKSPACE}/"}"
+                  ;;
+                *)
+                  DOCKER_EXTRA_MOUNTS+=(-v "${RCA_ABS}:/run/secrets/requests-ca-bundle.pem:ro")
+                  export REQUESTS_CA_BUNDLE="/run/secrets/requests-ca-bundle.pem"
+                  ;;
+              esac
+              ;;
+          esac
+        fi
+
         ARGS=("${JP_CMD}")
         if [ "${JP_CMD}" = "license-info" ] || [ "${JP_CMD}" = "check-license" ]; then
           if [ -n "${JIRA_SITE_URL:-}" ]; then
-            ARGS+=(--site-url "${JIRA_SITE_URL}")
+            ARGS+=(--site-url="${JIRA_SITE_URL}")
           fi
         else
           if [ -z "${JIRA_SITE_URL:-}" ] || [ -z "${JIRA_API_TOKEN:-${FORGE_API_TOKEN:-}}" ]; then
             echo "::error::Inputs 'site_url' and 'api_token' (or JIRA_SITE_URL/JIRA_API_TOKEN/FORGE_API_TOKEN env) are required for command '${JP_CMD}'" >&2
             exit 1
           fi
-          ARGS+=(--auth-mode "${JP_AUTH_MODE}")
-          if [ -n "${JP_PROJECTS}" ]; then ARGS+=(--projects "${JP_PROJECTS}"); fi
-          if [ -n "${JIRA_CLOUD_ID:-}" ]; then ARGS+=(--cloud-id "${JIRA_CLOUD_ID}"); fi
+          ARGS+=(--auth-mode="${JP_AUTH_MODE}")
+          if [ -n "${JP_PROJECTS}" ]; then ARGS+=(--projects="${JP_PROJECTS}"); fi
+          if [ -n "${JIRA_CLOUD_ID:-}" ]; then ARGS+=(--cloud-id="${JIRA_CLOUD_ID}"); fi
           if [ "${JP_SCOPED}" = "true" ]; then ARGS+=(--scoped-token); fi
           if [ "${JP_LOG_HOSTS}" = "true" ]; then ARGS+=(--log-http-hosts); fi
         fi
 
         if [ "${JP_CMD}" = "audit" ]; then
-          if [ -n "${JP_DAYS}" ]; then ARGS+=(--days "${JP_DAYS}"); fi
-          if [ -n "${JP_MAX_ISSUES}" ]; then ARGS+=(--max-issues "${JP_MAX_ISSUES}"); fi
+          if [ -n "${JP_DAYS}" ]; then ARGS+=(--days="${JP_DAYS}"); fi
+          if [ -n "${JP_MAX_ISSUES}" ]; then ARGS+=(--max-issues="${JP_MAX_ISSUES}"); fi
           if [ "${JP_JSON}" = "true" ]; then ARGS+=(--json-output); fi
         elif [ "${JP_CMD}" = "doctor" ] || [ "${JP_CMD}" = "verify-auth" ]; then
           if [ "${JP_SLAS}" = "true" ]; then ARGS+=(--include-jsm-slas); fi
           if [ "${JP_JSON}" = "true" ]; then ARGS+=(--json-output); fi
         elif [ "${JP_CMD}" = "sync" ]; then
-          ARGS+=(--dest "${JP_DEST}")
-          if [ -n "${JP_MAX_CF}" ]; then ARGS+=(--max-custom-field-columns "${JP_MAX_CF}"); fi
-          if [ -n "${JP_JQL}" ]; then ARGS+=(--jql "${JP_JQL}"); fi
-          if [ -n "${JP_SINCE_DAYS}" ]; then ARGS+=(--since-days "${JP_SINCE_DAYS}"); fi
-          if [ -n "${JP_MAX_RUNTIME}" ]; then ARGS+=(--max-runtime-minutes "${JP_MAX_RUNTIME}"); fi
+          ARGS+=(--dest="${JP_DEST}")
+          if [ -n "${JP_MAX_CF}" ]; then ARGS+=(--max-custom-field-columns="${JP_MAX_CF}"); fi
+          if [ -n "${JP_JQL}" ]; then ARGS+=(--jql="${JP_JQL}"); fi
+          if [ -n "${JP_SINCE_DAYS}" ]; then ARGS+=(--since-days="${JP_SINCE_DAYS}"); fi
+          if [ -n "${JP_MAX_RUNTIME}" ]; then ARGS+=(--max-runtime-minutes="${JP_MAX_RUNTIME}"); fi
           if [ "${JP_EXCLUDE_FREE_TEXT}" = "true" ]; then ARGS+=(--exclude-free-text); fi
           if [ "${JP_HASH_USER_PII}" = "true" ]; then ARGS+=(--hash-user-pii); fi
           if [ "${JP_SLAS}" = "true" ]; then ARGS+=(--include-jsm-slas); fi
@@ -405,11 +448,11 @@ runs:
             esac
             OUT_REL="${OUT_ABS#"${WORKSPACE}/"}"
             mkdir -p "${OUT_ABS}"
-            ARGS+=(--output-dir "/data/${OUT_REL}")
+            ARGS+=(--output-dir="/data/${OUT_REL}")
           fi
         fi
 
-        ENV_KEYS=(JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID FORGE_EMAIL FORGE_API_TOKEN JIRAPIPE_LICENSE_KEY)
+        ENV_KEYS=(JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID FORGE_EMAIL FORGE_API_TOKEN JIRAPIPE_LICENSE_KEY HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy SSL_CERT_FILE REQUESTS_CA_BUNDLE)
         WORKSPACE_MOUNT="${WORKSPACE}:/data:ro"
         if [ "${JP_CMD}" = "sync" ]; then
           ENV_KEYS+=(JIRAPIPE_PII_SALT)

@@ -24,6 +24,7 @@ import httpcore
 import httpx
 
 from jirapipe import __version__
+from jirapipe.transform import _clean_json_str
 
 _CLOUD_ID_RE = re.compile(r"\A[a-zA-Z0-9-]{8,128}\Z")
 _NUMERIC_LABEL_RE = re.compile(r"\A(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)\Z")
@@ -264,6 +265,10 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
     return proxies, no_proxy
 
 
+def _is_valid_port(s: str) -> bool:
+    return 1 <= len(s) <= 5 and s.isascii() and s.isdigit() and 1 <= int(s) <= 65535
+
+
 def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
     rules: list[_NoProxyRule] = []
     for raw in raw_entries:
@@ -306,11 +311,9 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
             host_part = entry[1:end_b]
             tail = entry[end_b + 1 :]
             if tail:
-                if not tail.startswith(":") or not tail[1:].isdigit():
+                if not tail.startswith(":") or not _is_valid_port(tail[1:]):
                     continue
                 port = int(tail[1:])
-                if not (1 <= port <= 65535):
-                    continue
             try:
                 ip = ipaddress.ip_address(host_part)
             except ValueError:
@@ -328,15 +331,19 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
 
         if entry.count(":") == 1:
             h_cand, p_cand = entry.rsplit(":", 1)
-            if not p_cand.isdigit():
+            if not _is_valid_port(p_cand):
                 continue
             port = int(p_cand)
-            if not (1 <= port <= 65535):
-                continue
             host_part = h_cand
 
         host_part = host_part.strip().rstrip(".").lower()
-        if not host_part or "*" in host_part:
+        if (
+            not host_part
+            or "*" in host_part
+            or ".." in host_part
+            or host_part.startswith(".")
+            or any(ch.isspace() for ch in host_part)
+        ):
             continue
         try:
             ip = ipaddress.ip_address(host_part)
@@ -1025,7 +1032,7 @@ class JiraClient:
             item_occ: dict[str, int] = {}
             tagged_values: list[tuple[str, str, dict[str, Any]]] = []
             for v in values:
-                pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                pid = _clean_json_str(str(v["id"])).strip() if v.get("id") is not None else ""
                 if pid:
                     page_ids.append(pid)
                     tagged_values.append(("id", pid, v))
@@ -1129,7 +1136,7 @@ class JiraClient:
             item_occ: dict[str, int] = {}
             tagged_values: list[tuple[str, str, dict[str, Any]]] = []
             for v in values:
-                pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                pid = _clean_json_str(str(v["id"])).strip() if v.get("id") is not None else ""
                 if pid:
                     page_ids.append(pid)
                     tagged_values.append(("id", pid, v))

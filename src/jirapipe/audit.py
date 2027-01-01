@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from jirapipe.jira_client import JiraClient
 from jirapipe.pipeline import validate_project_keys
-from jirapipe.transform import _format_history_id_part, _safe_int, parse_jira_timestamp
+from jirapipe.transform import _clean_json_str, _format_history_id_part, _safe_int, parse_jira_timestamp
 
 
 @dataclass
@@ -108,9 +108,9 @@ def run_audit(
             break
         issues_count += 1
         raw_issue_id = issue.get("id")
-        clean_issue_id = str(raw_issue_id).replace("\x00", "").strip() if raw_issue_id is not None else ""
+        clean_issue_id = _clean_json_str(str(raw_issue_id)).strip() if raw_issue_id is not None else ""
         raw_issue_key = issue.get("key")
-        clean_issue_key = str(raw_issue_key).replace("\x00", "").strip() if raw_issue_key is not None else ""
+        clean_issue_key = _clean_json_str(str(raw_issue_key)).strip() if raw_issue_key is not None else ""
         issue_ref = clean_issue_id if clean_issue_id else clean_issue_key
         histories = client.get_full_changelog(issue_ref, issue.get("changelog"))
         seen_hist_ids: set[str] = set()
@@ -118,7 +118,7 @@ def run_audit(
             if not isinstance(hist, dict):
                 continue
             raw_hid = hist.get("id")
-            clean_hid = str(raw_hid).replace("\x00", "").strip() if raw_hid is not None else ""
+            clean_hid = _clean_json_str(str(raw_hid)).strip() if raw_hid is not None else ""
             if clean_hid:
                 canon_hid = _format_history_id_part(clean_hid)
                 if canon_hid in seen_hist_ids:
