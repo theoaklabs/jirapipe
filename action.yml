@@ -8,19 +8,21 @@ branding:
 
 inputs:
   command:
-    description: "JiraPipe CLI subcommand: audit, sync, or license-info"
+    description: "JiraPipe CLI subcommand: audit, doctor, verify-auth, sync, license-info, or check-license"
     required: false
     default: "sync"
   site_url:
-    description: "Jira Cloud site URL (e.g. https://your-org.atlassian.net)"
-    required: true
+    description: "Jira Cloud site URL (e.g. https://your-org.atlassian.net). Required except for license-info/check-license."
+    required: false
+    default: ""
   email:
     description: "Atlassian account email (for Basic auth)"
     required: false
     default: ""
   api_token:
-    description: "Atlassian API token or service-account bearer token"
-    required: true
+    description: "Atlassian API token or service-account bearer token. Required except for license-info/check-license."
+    required: false
+    default: ""
   cloud_id:
     description: "Optional Atlassian Cloud ID for scoped token routing"
     required: false
@@ -37,6 +39,10 @@ inputs:
     description: "Target destination for sync: parquet, s3, postgres, bigquery, or snowflake"
     required: false
     default: "s3"
+  output_dir:
+    description: "Local output directory inside workspace for --dest parquet (default out)"
+    required: false
+    default: "out"
   projects:
     description: "Comma-separated Jira project keys (blank = all accessible)"
     required: false
@@ -49,6 +55,42 @@ inputs:
     description: "Optional initial lookback window in days (e.g. 14)"
     required: false
     default: ""
+  days:
+    description: "Trailing lookback window in days for audit (default 30)"
+    required: false
+    default: ""
+  max_issues:
+    description: "Optional cap on scanned issues for audit"
+    required: false
+    default: ""
+  max_runtime_minutes:
+    description: "Graceful runtime budget cap for large backfills (exits 3 on partial)"
+    required: false
+    default: ""
+  allow_partial_exit_code:
+    description: "Treat graceful budget stop (exit code 3) as success with a notice (true/false)"
+    required: false
+    default: "true"
+  max_custom_field_columns:
+    description: "Max promoted customfield_* columns on issues table"
+    required: false
+    default: "150"
+  exclude_free_text:
+    description: "Null summary, description, sprint goal, and worklog comments (true/false)"
+    required: false
+    default: "false"
+  hash_user_pii:
+    description: "Replace user display names with salted SHA-256 hashes (true/false)"
+    required: false
+    default: "false"
+  pii_salt:
+    description: "Optional salt for --hash-user-pii (sets JIRAPIPE_PII_SALT when non-empty)"
+    required: false
+    default: ""
+  json_output:
+    description: "Emit JSON output for audit/doctor (true/false)"
+    required: false
+    default: "false"
   s3_uri:
     description: "Target S3 URI for --dest s3 (e.g. s3://my-bucket/jirapipe)"
     required: false
@@ -65,14 +107,22 @@ inputs:
     description: "PostgreSQL DSN for --dest postgres"
     required: false
     default: ""
+  pg_schema:
+    description: "PostgreSQL target schema (defaults to public in CLI when unset)"
+    required: false
+    default: ""
   bq_project:
     description: "GCP project ID for --dest bigquery"
     required: false
     default: ""
   bq_dataset:
-    description: "BigQuery dataset ID"
+    description: "BigQuery dataset ID (defaults to jirapipe in CLI when unset)"
     required: false
-    default: "jirapipe"
+    default: ""
+  bq_location:
+    description: "BigQuery dataset location (defaults to US in CLI when unset)"
+    required: false
+    default: ""
   sf_account:
     description: "Snowflake account identifier"
     required: false
@@ -86,9 +136,9 @@ inputs:
     required: false
     default: ""
   sf_schema:
-    description: "Snowflake schema"
+    description: "Snowflake schema (defaults to PUBLIC in CLI when unset)"
     required: false
-    default: "PUBLIC"
+    default: ""
   sf_warehouse:
     description: "Snowflake warehouse"
     required: false
@@ -128,28 +178,40 @@ runs:
     - name: Run JiraPipe container
       shell: bash
       env:
-        JIRA_SITE_URL: ${{ inputs.site_url }}
-        JIRA_EMAIL: ${{ inputs.email }}
-        JIRA_API_TOKEN: ${{ inputs.api_token }}
-        JIRA_CLOUD_ID: ${{ inputs.cloud_id }}
-        JIRAPIPE_LICENSE_KEY: ${{ inputs.license_key }}
-        JIRAPIPE_S3_URI: ${{ inputs.s3_uri }}
-        S3_ENDPOINT_URL: ${{ inputs.s3_endpoint_url }}
-        AWS_REGION: ${{ inputs.aws_region }}
-        POSTGRES_DSN: ${{ inputs.postgres_dsn }}
-        BQ_PROJECT: ${{ inputs.bq_project }}
-        BQ_DATASET: ${{ inputs.bq_dataset }}
-        SNOWFLAKE_ACCOUNT: ${{ inputs.sf_account }}
-        SNOWFLAKE_USER: ${{ inputs.sf_user }}
-        SNOWFLAKE_DATABASE: ${{ inputs.sf_database }}
-        SNOWFLAKE_SCHEMA: ${{ inputs.sf_schema }}
-        SNOWFLAKE_WAREHOUSE: ${{ inputs.sf_warehouse }}
-        SNOWFLAKE_ROLE: ${{ inputs.sf_role }}
+        IN_JIRA_SITE_URL: ${{ inputs.site_url }}
+        IN_JIRA_EMAIL: ${{ inputs.email }}
+        IN_JIRA_API_TOKEN: ${{ inputs.api_token }}
+        IN_JIRA_CLOUD_ID: ${{ inputs.cloud_id }}
+        IN_JIRAPIPE_LICENSE_KEY: ${{ inputs.license_key }}
+        IN_JIRAPIPE_S3_URI: ${{ inputs.s3_uri }}
+        IN_S3_ENDPOINT_URL: ${{ inputs.s3_endpoint_url }}
+        IN_AWS_REGION: ${{ inputs.aws_region }}
+        IN_POSTGRES_DSN: ${{ inputs.postgres_dsn }}
+        IN_PG_SCHEMA: ${{ inputs.pg_schema }}
+        IN_BQ_PROJECT: ${{ inputs.bq_project }}
+        IN_BQ_DATASET: ${{ inputs.bq_dataset }}
+        IN_BQ_LOCATION: ${{ inputs.bq_location }}
+        IN_SNOWFLAKE_ACCOUNT: ${{ inputs.sf_account }}
+        IN_SNOWFLAKE_USER: ${{ inputs.sf_user }}
+        IN_SNOWFLAKE_DATABASE: ${{ inputs.sf_database }}
+        IN_SNOWFLAKE_SCHEMA: ${{ inputs.sf_schema }}
+        IN_SNOWFLAKE_WAREHOUSE: ${{ inputs.sf_warehouse }}
+        IN_SNOWFLAKE_ROLE: ${{ inputs.sf_role }}
         JP_CMD: ${{ inputs.command }}
         JP_DEST: ${{ inputs.dest }}
+        JP_OUTPUT_DIR: ${{ inputs.output_dir }}
         JP_PROJECTS: ${{ inputs.projects }}
         JP_JQL: ${{ inputs.jql }}
         JP_SINCE_DAYS: ${{ inputs.since_days }}
+        JP_DAYS: ${{ inputs.days }}
+        JP_MAX_ISSUES: ${{ inputs.max_issues }}
+        JP_MAX_RUNTIME: ${{ inputs.max_runtime_minutes }}
+        JP_ALLOW_PARTIAL: ${{ inputs.allow_partial_exit_code }}
+        JP_MAX_CF: ${{ inputs.max_custom_field_columns }}
+        JP_EXCLUDE_FREE_TEXT: ${{ inputs.exclude_free_text }}
+        JP_HASH_USER_PII: ${{ inputs.hash_user_pii }}
+        JP_PII_SALT: ${{ inputs.pii_salt }}
+        JP_JSON: ${{ inputs.json_output }}
         JP_AUTH_MODE: ${{ inputs.auth_mode }}
         JP_SCOPED: ${{ inputs.scoped_token }}
         JP_SLAS: ${{ inputs.include_jsm_slas }}
@@ -159,33 +221,135 @@ runs:
         JP_IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
-        ARGS=("${JP_CMD}")
-        if [ -n "${JP_PROJECTS}" ]; then ARGS+=(--projects "${JP_PROJECTS}"); fi
-        if [ -n "${JIRA_CLOUD_ID}" ]; then ARGS+=(--cloud-id "${JIRA_CLOUD_ID}"); fi
-        if [ "${JP_SCOPED}" = "true" ]; then ARGS+=(--scoped-token); fi
-        if [ -n "${JP_AUTH_MODE}" ]; then ARGS+=(--auth-mode "${JP_AUTH_MODE}"); fi
-        if [ "${JP_LOG_HOSTS}" = "true" ]; then ARGS+=(--log-http-hosts); fi
+        case "${JP_CMD}" in
+          sync|audit|doctor|verify-auth|license-info|check-license) ;;
+          *) echo "::error::Unsupported command '${JP_CMD}'" >&2; exit 1 ;;
+        esac
+        case "${JP_IMAGE}" in
+          -*|"") echo "::error::Invalid container image reference '${JP_IMAGE}'" >&2; exit 1 ;;
+        esac
 
-        if [ "${JP_CMD}" = "sync" ]; then
-          ARGS+=(--dest "${JP_DEST}")
+        # Preserve inherited $GITHUB_ENV / job env vars unless action input is explicitly non-empty.
+        [ -n "${IN_JIRA_SITE_URL}" ] && export JIRA_SITE_URL="${IN_JIRA_SITE_URL}"
+        [ -n "${IN_JIRA_EMAIL}" ] && export JIRA_EMAIL="${IN_JIRA_EMAIL}"
+        [ -n "${IN_JIRA_API_TOKEN}" ] && export JIRA_API_TOKEN="${IN_JIRA_API_TOKEN}"
+        [ -n "${IN_JIRA_CLOUD_ID}" ] && export JIRA_CLOUD_ID="${IN_JIRA_CLOUD_ID}"
+        [ -n "${IN_JIRAPIPE_LICENSE_KEY}" ] && export JIRAPIPE_LICENSE_KEY="${IN_JIRAPIPE_LICENSE_KEY}"
+        [ -n "${IN_JIRAPIPE_S3_URI}" ] && export JIRAPIPE_S3_URI="${IN_JIRAPIPE_S3_URI}"
+        [ -n "${IN_S3_ENDPOINT_URL}" ] && export S3_ENDPOINT_URL="${IN_S3_ENDPOINT_URL}"
+        [ -n "${IN_AWS_REGION}" ] && export AWS_REGION="${IN_AWS_REGION}"
+        [ -n "${IN_POSTGRES_DSN}" ] && export POSTGRES_DSN="${IN_POSTGRES_DSN}"
+        [ -n "${IN_PG_SCHEMA}" ] && export PG_SCHEMA="${IN_PG_SCHEMA}"
+        [ -n "${IN_BQ_PROJECT}" ] && export BQ_PROJECT="${IN_BQ_PROJECT}"
+        [ -n "${IN_BQ_DATASET}" ] && export BQ_DATASET="${IN_BQ_DATASET}"
+        [ -n "${IN_BQ_LOCATION}" ] && export BQ_LOCATION="${IN_BQ_LOCATION}"
+        [ -n "${IN_SNOWFLAKE_ACCOUNT}" ] && export SNOWFLAKE_ACCOUNT="${IN_SNOWFLAKE_ACCOUNT}"
+        [ -n "${IN_SNOWFLAKE_USER}" ] && export SNOWFLAKE_USER="${IN_SNOWFLAKE_USER}"
+        [ -n "${IN_SNOWFLAKE_DATABASE}" ] && export SNOWFLAKE_DATABASE="${IN_SNOWFLAKE_DATABASE}"
+        [ -n "${IN_SNOWFLAKE_SCHEMA}" ] && export SNOWFLAKE_SCHEMA="${IN_SNOWFLAKE_SCHEMA}"
+        [ -n "${IN_SNOWFLAKE_WAREHOUSE}" ] && export SNOWFLAKE_WAREHOUSE="${IN_SNOWFLAKE_WAREHOUSE}"
+        [ -n "${IN_SNOWFLAKE_ROLE}" ] && export SNOWFLAKE_ROLE="${IN_SNOWFLAKE_ROLE}"
+        [ -n "${JP_PII_SALT}" ] && export JIRAPIPE_PII_SALT="${JP_PII_SALT}"
+
+        WORKSPACE="$(realpath "${GITHUB_WORKSPACE:-$PWD}")"
+        DOCKER_EXTRA_MOUNTS=()
+        DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")
+
+        # Canonicalize and rewrite host credential paths inside $WORKSPACE to /data/... or mount read-only.
+        if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+          CRED_ABS="$(realpath "${GOOGLE_APPLICATION_CREDENTIALS}")"
+          case "${CRED_ABS}" in
+            "${WORKSPACE}/"*)
+              export GOOGLE_APPLICATION_CREDENTIALS="/data/${CRED_ABS#"${WORKSPACE}/"}"
+              ;;
+            *)
+              DOCKER_EXTRA_MOUNTS+=(-v "${CRED_ABS}:/run/secrets/gcp-creds.json:ro")
+              export GOOGLE_APPLICATION_CREDENTIALS="/run/secrets/gcp-creds.json"
+              ;;
+          esac
+        fi
+        if [ -n "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" ] && [ -f "${SNOWFLAKE_PRIVATE_KEY_PATH}" ]; then
+          KEY_ABS="$(realpath "${SNOWFLAKE_PRIVATE_KEY_PATH}")"
+          case "${KEY_ABS}" in
+            "${WORKSPACE}/"*)
+              export SNOWFLAKE_PRIVATE_KEY_PATH="/data/${KEY_ABS#"${WORKSPACE}/"}"
+              ;;
+            *)
+              DOCKER_EXTRA_MOUNTS+=(-v "${KEY_ABS}:/run/secrets/snowflake.p8:ro")
+              export SNOWFLAKE_PRIVATE_KEY_PATH="/run/secrets/snowflake.p8"
+              ;;
+          esac
+        fi
+
+        ARGS=("${JP_CMD}")
+        if [ "${JP_CMD}" = "license-info" ] || [ "${JP_CMD}" = "check-license" ]; then
+          if [ -n "${JIRA_SITE_URL:-}" ]; then
+            ARGS+=(--site-url "${JIRA_SITE_URL}")
+          fi
+        else
+          if [ -z "${JIRA_SITE_URL:-}" ] || [ -z "${JIRA_API_TOKEN:-}" ]; then
+            echo "::error::Inputs 'site_url' and 'api_token' (or JIRA_SITE_URL/JIRA_API_TOKEN env) are required for command '${JP_CMD}'" >&2
+            exit 1
+          fi
+          ARGS+=(--auth-mode "${JP_AUTH_MODE}")
+          if [ -n "${JP_PROJECTS}" ]; then ARGS+=(--projects "${JP_PROJECTS}"); fi
+          if [ -n "${JIRA_CLOUD_ID:-}" ]; then ARGS+=(--cloud-id "${JIRA_CLOUD_ID}"); fi
+          if [ "${JP_SCOPED}" = "true" ]; then ARGS+=(--scoped-token); fi
+          if [ "${JP_LOG_HOSTS}" = "true" ]; then ARGS+=(--log-http-hosts); fi
+        fi
+
+        if [ "${JP_CMD}" = "audit" ]; then
+          if [ -n "${JP_DAYS}" ]; then ARGS+=(--days "${JP_DAYS}"); fi
+          if [ -n "${JP_MAX_ISSUES}" ]; then ARGS+=(--max-issues "${JP_MAX_ISSUES}"); fi
+          if [ "${JP_JSON}" = "true" ]; then ARGS+=(--json-output); fi
+        elif [ "${JP_CMD}" = "doctor" ] || [ "${JP_CMD}" = "verify-auth" ]; then
+          if [ "${JP_SLAS}" = "true" ]; then ARGS+=(--include-jsm-slas); fi
+          if [ "${JP_JSON}" = "true" ]; then ARGS+=(--json-output); fi
+        elif [ "${JP_CMD}" = "sync" ]; then
+          ARGS+=(--dest "${JP_DEST}" --max-custom-field-columns "${JP_MAX_CF}")
           if [ -n "${JP_JQL}" ]; then ARGS+=(--jql "${JP_JQL}"); fi
           if [ -n "${JP_SINCE_DAYS}" ]; then ARGS+=(--since-days "${JP_SINCE_DAYS}"); fi
+          if [ -n "${JP_MAX_RUNTIME}" ]; then ARGS+=(--max-runtime-minutes "${JP_MAX_RUNTIME}"); fi
+          if [ "${JP_EXCLUDE_FREE_TEXT}" = "true" ]; then ARGS+=(--exclude-free-text); fi
+          if [ "${JP_HASH_USER_PII}" = "true" ]; then ARGS+=(--hash-user-pii); fi
           if [ "${JP_SLAS}" = "true" ]; then ARGS+=(--include-jsm-slas); fi
           if [ "${JP_PARTITION}" = "true" ]; then ARGS+=(--partition-by-project); fi
           if [ "${JP_FULL}" = "true" ]; then ARGS+=(--full-refresh); fi
           if [ "${JP_DEST}" = "parquet" ]; then
-            mkdir -p "${GITHUB_WORKSPACE:-$PWD}/out"
-            ARGS+=(--output-dir /data/out)
+            OUT_REL="${JP_OUTPUT_DIR#/}"
+            case "${OUT_REL}" in
+              ""|*..*) echo "::error::Invalid output_dir '${JP_OUTPUT_DIR}'" >&2; exit 1 ;;
+            esac
+            mkdir -p "${WORKSPACE}/${OUT_REL}"
+            ARGS+=(--output-dir "/data/${OUT_REL}")
           fi
         fi
 
-        docker run --rm \
-          -v "${GITHUB_WORKSPACE:-$PWD}:/data" \
-          -e JIRA_SITE_URL -e JIRA_EMAIL -e JIRA_API_TOKEN -e JIRA_CLOUD_ID \
-          -e JIRAPIPE_LICENSE_KEY -e JIRAPIPE_S3_URI -e S3_ENDPOINT_URL -e AWS_REGION \
-          -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-          -e POSTGRES_DSN -e BQ_PROJECT -e BQ_DATASET -e GOOGLE_APPLICATION_CREDENTIALS \
-          -e SNOWFLAKE_ACCOUNT -e SNOWFLAKE_USER -e SNOWFLAKE_PASSWORD \
-          -e SNOWFLAKE_PRIVATE_KEY_PATH -e SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
-          -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA -e SNOWFLAKE_WAREHOUSE -e SNOWFLAKE_ROLE \
+        DOCKER_ENV_ARGS=()
+        for var in \
+          JIRA_SITE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_CLOUD_ID \
+          JIRAPIPE_LICENSE_KEY JIRAPIPE_PII_SALT \
+          JIRAPIPE_S3_URI S3_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION \
+          AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+          POSTGRES_DSN PG_SCHEMA BQ_PROJECT BQ_DATASET BQ_LOCATION GOOGLE_APPLICATION_CREDENTIALS \
+          SNOWFLAKE_ACCOUNT SNOWFLAKE_USER SNOWFLAKE_PASSWORD \
+          SNOWFLAKE_PRIVATE_KEY_PATH SNOWFLAKE_PRIVATE_KEY_PEM SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
+          SNOWFLAKE_DATABASE SNOWFLAKE_SCHEMA SNOWFLAKE_WAREHOUSE SNOWFLAKE_ROLE; do
+          if [ -n "${!var:-}" ]; then
+            DOCKER_ENV_ARGS+=(-e "${var}")
+          fi
+        done
+
+        set +e
+        docker run --rm "${DOCKER_USER_ARGS[@]}" \
+          -v "${WORKSPACE}:/data" \
+          "${DOCKER_EXTRA_MOUNTS[@]}" \
+          "${DOCKER_ENV_ARGS[@]}" \
           "${JP_IMAGE}" "${ARGS[@]}"
+        RC=$?
+        set -e
+        if [ "${RC}" -eq 3 ] && [ "${JP_ALLOW_PARTIAL}" = "true" ]; then
+          echo "::notice::JiraPipe paused cleanly at max_runtime_minutes budget (exit 3); next scheduled run resumes from saved watermark."
+          exit 0
+        fi
+        exit "${RC}"

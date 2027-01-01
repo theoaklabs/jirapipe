@@ -12,3 +12,6 @@ __pycache__/
 .pytest_cache/
 *.parquet
 _jirapipe_state.json
+*.egg-info/
+build/
+dist/

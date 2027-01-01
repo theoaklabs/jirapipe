@@ -113,7 +113,7 @@ def test_jql_since_days_and_jsm_project_prefilter(tmp_path):
     from jirapipe.pipeline import build_incremental_jql
 
     jql = build_incremental_jql(["ENG"], None, "UTC", jql_filter="priority = High", since_days=14)
-    assert "project in (ENG)" in jql
+    assert 'project in ("ENG")' in jql
     assert "(priority = High)" in jql
     assert "updated >= -14d" in jql
 

@@ -1,5 +1,5 @@
 Oak Labs LLC Source-Available License (Version 1.0)
-Copyright (c) 2026 Oak Labs LLC. All rights reserved.
+Copyright (c) 2027 Oak Labs LLC. All rights reserved.
 
 1. Source Inspection and Audit
 Oak Labs LLC grants you a non-exclusive, non-transferable license to view,
@@ -9,16 +9,16 @@ License.
 
 2. Free Mode
 You may run unmodified builds of JiraPipe internally for commercial or
-non-commercial use at no charge in Free Mode (`jirapipe audit` and basic sync
-within the Free Mode issue cap of 1,000 issues), provided all copyright
-notices and this License remain intact.
+non-commercial use at no charge in Free Mode (`jirapipe audit` and full-schema
+sync across all 6 tables, `issue_field_history`, automatic `customfield_*` DDL
+evolution, and JSM SLAs across all 5 destinations within the Free Sandbox cap
+of 1,500 issues), provided all copyright notices and this License remain intact.
 
 3. Commercial Tiers (Starter, Team, Scale)
-Paid capabilities, including higher or unlimited issue limits, full
-`issue_field_history` reconstruction, automatic `customfield_*` DDL evolution,
-and Jira Service Management (JSM) SLA cycle extraction, require a valid, active
-offline Ed25519 license key issued by Oak Labs LLC for your organization
-(https://www.theoaklabs.com/jirapipe or support@theoaklabs.com).
+Paid tiers unlock higher or unlimited issue limits, multi-site sync, and
+production warehouse destinations beyond the 1,500-issue Free Sandbox cap, and
+require a valid, active offline Ed25519 license key issued by Oak Labs LLC for
+your organization (https://www.theoaklabs.com/jirapipe or support@theoaklabs.com).
 
 4. Restrictions
 You may NOT:

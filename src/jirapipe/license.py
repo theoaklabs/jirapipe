@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -12,6 +14,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 DEFAULT_PUBLIC_KEY_B64 = "ydyNCF2o6VMcxg3bX1bh_9gq8g-5ka9hiwoUfP5NMIg"
+_B64URL_STRICT_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 
 class LicenseError(ValueError):
@@ -31,6 +34,9 @@ class LicenseEntitlements:
     site: str | None = None
     allowed_destinations: tuple[str, ...] = ("parquet", "s3", "postgres", "bigquery", "snowflake")
     days_until_expiry: int | None = None
+    sites: tuple[str, ...] = ()
+    max_sites: int | None = 1
+    license_fingerprint: str | None = None
 
 
 ALL_DESTINATIONS: tuple[str, ...] = ("parquet", "s3", "postgres", "bigquery", "snowflake")
@@ -40,6 +46,7 @@ STARTER_DESTINATIONS: tuple[str, ...] = ("parquet", "s3", "postgres")
 TIER_MATRIX: dict[str, dict[str, object]] = {
     "free": {
         "max_issues": 1500,
+        "max_sites": 1,
         "audit": True,
         "changelog_history": True,
         "customfield_ddl": True,
@@ -48,6 +55,7 @@ TIER_MATRIX: dict[str, dict[str, object]] = {
     },
     "starter": {
         "max_issues": 25_000,
+        "max_sites": 1,
         "audit": True,
         "changelog_history": True,
         "customfield_ddl": True,
@@ -56,6 +64,7 @@ TIER_MATRIX: dict[str, dict[str, object]] = {
     },
     "team": {
         "max_issues": 250_000,
+        "max_sites": 3,
         "audit": True,
         "changelog_history": True,
         "customfield_ddl": True,
@@ -64,6 +73,7 @@ TIER_MATRIX: dict[str, dict[str, object]] = {
     },
     "scale": {
         "max_issues": None,
+        "max_sites": None,
         "audit": True,
         "changelog_history": True,
         "customfield_ddl": True,
@@ -73,19 +83,43 @@ TIER_MATRIX: dict[str, dict[str, object]] = {
 }
 
 
+def _b64_decode_pubkey(segment: str) -> bytes:
+    """Permissive standard or URL-safe base64 decoder for Ed25519 public keys."""
+    if not isinstance(segment, str) or not segment.strip():
+        raise LicenseError("Invalid base64 encoding in Ed25519 public key.")
+    cleaned = segment.strip()
+    padding = "=" * (-len(cleaned) % 4)
+    try:
+        return base64.urlsafe_b64decode(cleaned + padding)
+    except Exception as exc:
+        raise LicenseError("Invalid base64 encoding in Ed25519 public key.") from exc
+
+
 def _b64url_decode(segment: str) -> bytes:
+    """Strict unpadded canonical base64url decoder for license payloads and signatures."""
+    if not isinstance(segment, str) or not _B64URL_STRICT_RE.match(segment):
+        raise LicenseError("Invalid base64url encoding in license key.")
     padding = "=" * (-len(segment) % 4)
     try:
-        return base64.urlsafe_b64decode(segment + padding)
+        raw = base64.urlsafe_b64decode(segment + padding)
     except Exception as exc:
         raise LicenseError("Invalid base64url encoding in license key.") from exc
+    canonical = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    if canonical != segment:
+        raise LicenseError("Non-canonical base64url encoding in license key.")
+    return raw
 
 
 def _extract_host(site_url: str | None) -> str:
     if not site_url:
         return ""
-    parsed = urlparse(site_url if "://" in site_url else f"https://{site_url}")
-    return (parsed.hostname or "").lower()
+    raw = str(site_url).strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    if parsed.username or parsed.password:
+        return ""
+    return (parsed.hostname or "").rstrip(".").lower()
 
 
 def verify_license_key(
@@ -107,28 +141,41 @@ def verify_license_key(
             jsm_slas=True,
             allowed_destinations=ALL_DESTINATIONS,
             days_until_expiry=None,
+            sites=(),
+            max_sites=1,
+            license_fingerprint=None,
         )
 
-    parts = license_key.strip().split(".")
+    cleaned_key = license_key.strip()
+    try:
+        cleaned_key_ascii = cleaned_key.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise LicenseError("License key must contain ASCII characters only.") from exc
+
+    parts = cleaned_key.split(".")
     if len(parts) != 3 or parts[0] != "JP1":
         raise LicenseError("Invalid license key format. Expected JP1.<payload>.<signature>.")
 
     _, payload_b64, sig_b64 = parts
-    pub_raw = _b64url_decode(public_key_b64)
+    pub_raw = _b64_decode_pubkey(public_key_b64)
     if len(pub_raw) != 32:
         raise LicenseError("Invalid Ed25519 public key length.")
     public_key = Ed25519PublicKey.from_public_bytes(pub_raw)
 
     signature = _b64url_decode(sig_b64)
+    payload_bytes = _b64url_decode(payload_b64)
     try:
         public_key.verify(signature, payload_b64.encode("ascii"))
     except InvalidSignature as exc:
         raise LicenseError("License signature verification failed.") from exc
 
     try:
-        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        payload = json.loads(payload_bytes.decode("utf-8"))
     except Exception as exc:
         raise LicenseError("License payload is not valid UTF-8 JSON.") from exc
+
+    if not isinstance(payload, dict):
+        raise LicenseError("License payload must be a JSON object.")
 
     tier = str(payload.get("tier") or "").lower()
     if tier not in {"starter", "team", "scale"}:
@@ -141,23 +188,52 @@ def verify_license_key(
         expires_dt = datetime.fromisoformat(str(expires_raw).replace("Z", "+00:00"))
         if expires_dt.tzinfo is None:
             expires_dt = expires_dt.replace(tzinfo=timezone.utc)
+        else:
+            expires_dt = expires_dt.astimezone(timezone.utc)
     except ValueError as exc:
         raise LicenseError(f"Invalid expires_at timestamp '{expires_raw}'.") from exc
 
-    check_now = now or datetime.now(timezone.utc)
+    if now is None:
+        check_now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        check_now = now.replace(tzinfo=timezone.utc)
+    else:
+        check_now = now.astimezone(timezone.utc)
+
     if check_now > expires_dt:
         raise LicenseError(f"License key expired on {expires_dt.isoformat()}.")
 
-    licensed_site = str(payload.get("site") or "").strip().lower() or None
-    if licensed_site and site_url:
+    sites_list: list[str] = []
+    seen_sites: set[str] = set()
+    raw_sites = payload.get("sites")
+    if raw_sites is not None:
+        if not isinstance(raw_sites, list):
+            raise LicenseError("License payload field 'sites' must be a list of hostnames.")
+        for entry in raw_sites:
+            host = _extract_host(str(entry))
+            if host and host not in seen_sites:
+                seen_sites.add(host)
+                sites_list.append(host)
+    raw_site = payload.get("site")
+    if raw_site:
+        host = _extract_host(str(raw_site))
+        if host and host not in seen_sites:
+            seen_sites.add(host)
+            sites_list.append(host)
+
+    licensed_sites = tuple(sites_list)
+    licensed_site = licensed_sites[0] if licensed_sites else None
+
+    if licensed_sites and site_url is not None and str(site_url).strip():
         actual_host = _extract_host(site_url)
-        if actual_host and actual_host != licensed_site:
+        if not actual_host or actual_host not in licensed_sites:
             raise LicenseError(
-                f"License key is scoped to site '{licensed_site}', not '{actual_host}'."
+                f"License key is scoped to site(s) {', '.join(licensed_sites)}, not '{actual_host or site_url}'."
             )
 
     cfg = TIER_MATRIX[tier]
     days_left = max(0, int((expires_dt - check_now).total_seconds() // 86400))
+    fingerprint = hashlib.sha256(cleaned_key_ascii).hexdigest()[:16]
     return LicenseEntitlements(
         tier=tier,
         org=str(payload.get("org") or "Licensed Organization"),
@@ -170,4 +246,7 @@ def verify_license_key(
         site=licensed_site,
         allowed_destinations=cfg["allowed_destinations"],  # type: ignore[arg-type]
         days_until_expiry=days_left,
+        sites=licensed_sites,
+        max_sites=cfg["max_sites"],  # type: ignore[arg-type]
+        license_fingerprint=fingerprint,
     )

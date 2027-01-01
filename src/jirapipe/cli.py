@@ -1,19 +1,132 @@
-"""JiraPipe CLI entrypoint (audit, sync, license-info)."""
+"""JiraPipe CLI entrypoint (audit, doctor, sync, license-info, check-license)."""
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
+import re
 import sys
 
 import click
 
+from jirapipe import __version__
 from jirapipe.audit import format_audit_report, run_audit
 from jirapipe.destinations.parquet import ParquetDestination
 from jirapipe.destinations.postgres import PostgresDestination
 from jirapipe.jira_client import JiraClient
 from jirapipe.license import LicenseError, verify_license_key
 from jirapipe.pipeline import run_sync
+
+_PASSWORD_KEY_RE = re.compile(r"(?i)password\s*=\s*")
+_URI_PASSWORD_RE = re.compile(
+    r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]*:)([^/\s]+)(@)"
+)
+
+
+def _redact_password_kv(text: str) -> str:
+    """Linear-time redactor for password=... values (plain, quoted, doubled-quote, escaped outer quote)."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _PASSWORD_KEY_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.end()])
+        i = m.end()
+        if i >= n:
+            pos = i
+            break
+
+        ch = text[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            out.append("***")
+            pos = min(i, n)
+            continue
+
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", '"'):
+            quote = text[i + 1]
+            i += 2
+            while i < n:
+                if text[i] == "\\":
+                    bs_start = i
+                    while i < n and text[i] == "\\":
+                        i += 1
+                    bs_count = i - bs_start
+                    if i < n and text[i] == quote:
+                        i += 1
+                        if bs_count % 4 != 3:
+                            break
+                    elif i < n and bs_count % 2 == 1:
+                        i += 1
+                elif text[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append("***")
+            pos = min(i, n)
+            continue
+
+        val_start = i
+        while i < n and text[i] not in " \t\r\n\v\f&;\"'":
+            i += 1
+        if i > val_start:
+            out.append("***")
+        pos = i
+    return "".join(out)
+
+
+def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None) -> str:
+    """Strip DSN passwords, password= key/value pairs, and configured secret values from error text."""
+    text = str(message)
+    if "://" in text:
+        text = _URI_PASSWORD_RE.sub(r"\1***\3", text)
+    text = _redact_password_kv(text)
+    candidates = [
+        os.environ.get("JIRA_API_TOKEN"),
+        os.environ.get("FORGE_API_TOKEN"),
+        os.environ.get("POSTGRES_DSN"),
+        os.environ.get("SNOWFLAKE_PASSWORD"),
+        os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"),
+        os.environ.get("SNOWFLAKE_PRIVATE_KEY_PEM"),
+        os.environ.get("AWS_SECRET_ACCESS_KEY"),
+        os.environ.get("AWS_SESSION_TOKEN"),
+        os.environ.get("JIRAPIPE_LICENSE_KEY"),
+        os.environ.get("JIRAPIPE_PII_SALT"),
+    ]
+    if extra_secrets:
+        candidates.extend(extra_secrets)
+    for secret in candidates:
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "***")
+    return text
+
+
+def _format_error(exc: Exception, extra_secrets: list[str | None] | None = None) -> str:
+    msg = _redact_secrets(str(exc) or exc.__class__.__name__, extra_secrets=extra_secrets)
+    if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EROFS):
+        msg += (
+            " (Hint: if running in Docker, ensure the output directory exists and pass "
+            '--user "$(id -u):$(id -g)" with a writable mount such as -v "$PWD/out:/data/out".)'
+        )
+    return msg
 
 
 def _resolve_jira_auth(
@@ -33,7 +146,97 @@ def _resolve_jira_auth(
     return s, e, t
 
 
+def _emit_license_info(license_key: str | None, site_url: str | None) -> None:
+    try:
+        ent = verify_license_key(license_key, site_url=site_url)
+    except LicenseError as exc:
+        click.echo(f"INVALID: {_redact_secrets(str(exc), [license_key])}", err=True)
+        sys.exit(1)
+
+    click.echo(
+        json.dumps(
+            {
+                "tier": ent.tier,
+                "org": ent.org,
+                "max_issues": ent.max_issues,
+                "max_sites": ent.max_sites,
+                "allowed_destinations": list(ent.allowed_destinations),
+                "changelog_history": ent.changelog_history,
+                "customfield_ddl": ent.customfield_ddl,
+                "jsm_slas": ent.jsm_slas,
+                "expires_at": ent.expires_at,
+                "days_until_expiry": ent.days_until_expiry,
+                "site": ent.site,
+                "sites": list(ent.sites),
+                "license_fingerprint": ent.license_fingerprint,
+            },
+            indent=2,
+        )
+    )
+
+
+def _run_doctor(
+    site_url: str | None,
+    email: str | None,
+    api_token: str | None,
+    cloud_id: str | None,
+    scoped_token: bool,
+    auth_mode: str,
+    projects: str,
+    include_jsm_slas: bool,
+    license_key: str | None,
+    as_json: bool,
+    log_http_hosts: bool,
+) -> None:
+    s, e, t = _resolve_jira_auth(site_url, email, api_token, auth_mode=auth_mode)
+    secrets = [t, license_key]
+    proj_list = [p.strip() for p in projects.split(",") if p.strip()]
+    try:
+        entitlements = verify_license_key(license_key, site_url=s)
+        with JiraClient(
+            s,
+            e,
+            t,
+            cloud_id=cloud_id,
+            scoped_token=scoped_token,
+            auth_mode=auth_mode,
+        ) as client:
+            if entitlements.sites and cloud_id and cloud_id.strip():
+                client.verify_cloud_id_binding()
+            report = client.probe_endpoints(
+                projects=proj_list or None,
+                include_jsm_slas=include_jsm_slas,
+            )
+    except Exception as exc:
+        raise click.ClickException(_format_error(exc, extra_secrets=secrets)) from exc
+
+    report["license"] = {
+        "tier": entitlements.tier,
+        "max_issues": entitlements.max_issues,
+        "max_sites": entitlements.max_sites,
+        "days_until_expiry": entitlements.days_until_expiry,
+    }
+    if as_json:
+        click.echo(json.dumps(report, indent=2))
+    else:
+        click.echo(f"JiraPipe Doctor ({report['site_url']})")
+        click.echo(f"  License Tier:   {entitlements.tier}")
+        for name, detail in report["checks"].items():
+            status = "OK" if detail.get("ok") else "FAIL"
+            extra = detail.get("error") or detail.get("note") or ""
+            suffix = f" ({_redact_secrets(str(extra), secrets)})" if extra else ""
+            click.echo(f"  {name:<16} {status}{suffix}")
+        if log_http_hosts:
+            click.echo(
+                f"[JiraPipe] Contacted Jira HTTP hosts: {', '.join(report['contacted_hosts']) or 'none'}",
+                err=True,
+            )
+    if not report["ok"]:
+        sys.exit(1)
+
+
 @click.group()
+@click.version_option(version=__version__)
 def main() -> None:
     """JiraPipe: Zero-egress Customer-VPC Jira & JSM Cloud sync runner."""
 
@@ -46,6 +249,8 @@ def main() -> None:
 @click.option("--scoped-token", is_flag=True, help="Route requests via api.atlassian.com/ex/jira/{cloudId}")
 @click.option("--auth-mode", type=click.Choice(["basic", "bearer"]), default="basic", help="Jira HTTP auth scheme")
 @click.option("--projects", default="", help="Comma-separated Jira project keys (default: all accessible)")
+@click.option("--days", type=click.IntRange(1, 3650), default=30, show_default=True, help="Trailing lookback window in days")
+@click.option("--max-issues", type=click.IntRange(min=1), default=None, help="Optional cap on scanned issues for fast sampling")
 @click.option("--json-output", "as_json", is_flag=True, help="Emit JSON output")
 @click.option("--log-http-hosts", is_flag=True, help="Print unique HTTP hosts contacted (egress audit)")
 def audit(
@@ -56,15 +261,28 @@ def audit(
     scoped_token: bool,
     auth_mode: str,
     projects: str,
+    days: int,
+    max_issues: int | None,
     as_json: bool,
     log_http_hosts: bool,
 ) -> None:
-    """Estimate trailing-30-day Jira MAR and connector costs locally (free)."""
+    """Estimate trailing-window Jira MAR and connector costs locally (free)."""
     s, e, t = _resolve_jira_auth(site_url, email, api_token, auth_mode=auth_mode)
     proj_list = [p.strip() for p in projects.split(",") if p.strip()]
-    with JiraClient(s, e, t, cloud_id=cloud_id, scoped_token=scoped_token, auth_mode=auth_mode) as client:
-        report = run_audit(client, projects=proj_list or None)
-        hosts = sorted(client.contacted_hosts)
+    try:
+        with JiraClient(
+            s, e, t, cloud_id=cloud_id, scoped_token=scoped_token, auth_mode=auth_mode
+        ) as client:
+            report = run_audit(
+                client,
+                projects=proj_list or None,
+                days=days,
+                max_issues=max_issues,
+            )
+            hosts = sorted(client.contacted_hosts)
+    except Exception as exc:
+        raise click.ClickException(_format_error(exc, extra_secrets=[t])) from exc
+
     click.echo(format_audit_report(report, as_json=as_json))
     if log_http_hosts:
         click.echo(f"[JiraPipe] Contacted Jira HTTP hosts: {', '.join(hosts) or 'none'}", err=True)
@@ -77,9 +295,78 @@ def audit(
 @click.option("--cloud-id", envvar="JIRA_CLOUD_ID", default=None, help="Atlassian Cloud ID for scoped tokens")
 @click.option("--scoped-token", is_flag=True, help="Route requests via api.atlassian.com/ex/jira/{cloudId}")
 @click.option("--auth-mode", type=click.Choice(["basic", "bearer"]), default="basic", help="Jira HTTP auth scheme")
+@click.option("--projects", default="", help="Comma-separated Jira project keys")
+@click.option("--include-jsm-slas", is_flag=True, help="Verify JSM Service Desk API access")
+@click.option("--license-key", envvar="JIRAPIPE_LICENSE_KEY", default=None, help="Optional offline Ed25519 license key")
+@click.option("--json-output", "as_json", is_flag=True, help="Emit JSON output")
+@click.option("--log-http-hosts", is_flag=True, help="Print unique HTTP hosts contacted")
+def doctor(
+    site_url: str | None,
+    email: str | None,
+    api_token: str | None,
+    cloud_id: str | None,
+    scoped_token: bool,
+    auth_mode: str,
+    projects: str,
+    include_jsm_slas: bool,
+    license_key: str | None,
+    as_json: bool,
+    log_http_hosts: bool,
+) -> None:
+    """Verify Jira Cloud connectivity, permissions, and optional license key."""
+    _run_doctor(
+        site_url, email, api_token, cloud_id, scoped_token, auth_mode,
+        projects, include_jsm_slas, license_key, as_json, log_http_hosts,
+    )
+
+
+@main.command("verify-auth")
+@click.option("--site-url", envvar="JIRA_SITE_URL", help="Jira Cloud base URL")
+@click.option("--email", help="Atlassian account email")
+@click.option("--api-token", help="Atlassian API token")
+@click.option("--cloud-id", envvar="JIRA_CLOUD_ID", default=None, help="Atlassian Cloud ID for scoped tokens")
+@click.option("--scoped-token", is_flag=True, help="Route requests via api.atlassian.com/ex/jira/{cloudId}")
+@click.option("--auth-mode", type=click.Choice(["basic", "bearer"]), default="basic", help="Jira HTTP auth scheme")
+@click.option("--projects", default="", help="Comma-separated Jira project keys")
+@click.option("--include-jsm-slas", is_flag=True, help="Verify JSM Service Desk API access")
+@click.option("--license-key", envvar="JIRAPIPE_LICENSE_KEY", default=None, help="Optional offline Ed25519 license key")
+@click.option("--json-output", "as_json", is_flag=True, help="Emit JSON output")
+@click.option("--log-http-hosts", is_flag=True, help="Print unique HTTP hosts contacted")
+def verify_auth(
+    site_url: str | None,
+    email: str | None,
+    api_token: str | None,
+    cloud_id: str | None,
+    scoped_token: bool,
+    auth_mode: str,
+    projects: str,
+    include_jsm_slas: bool,
+    license_key: str | None,
+    as_json: bool,
+    log_http_hosts: bool,
+) -> None:
+    """Alias for `doctor`."""
+    _run_doctor(
+        site_url, email, api_token, cloud_id, scoped_token, auth_mode,
+        projects, include_jsm_slas, license_key, as_json, log_http_hosts,
+    )
+
+
+@main.command()
+@click.option("--site-url", envvar="JIRA_SITE_URL", help="Jira Cloud base URL")
+@click.option("--email", help="Atlassian account email")
+@click.option("--api-token", help="Atlassian API token")
+@click.option("--cloud-id", envvar="JIRA_CLOUD_ID", default=None, help="Atlassian Cloud ID for scoped tokens")
+@click.option("--scoped-token", is_flag=True, help="Route requests via api.atlassian.com/ex/jira/{cloudId}")
+@click.option("--auth-mode", type=click.Choice(["basic", "bearer"]), default="basic", help="Jira HTTP auth scheme")
 @click.option("--projects", default="", help="Comma-separated Jira project keys (e.g. SCRUM,ENG)")
 @click.option("--jql", "jql_filter", default=None, help="Optional extra JQL filter clause")
-@click.option("--since-days", type=int, default=None, help="Initial backfill lookback window in days (e.g. 14)")
+@click.option("--since-days", type=click.IntRange(min=1), default=None, help="Initial backfill lookback window in days (e.g. 14)")
+@click.option("--max-runtime-minutes", type=float, default=None, help="Graceful runtime budget cap (exits 3 on partial pause)")
+@click.option("--max-custom-field-columns", type=click.IntRange(min=0), default=150, show_default=True, help="Max promoted customfield_* columns on issues")
+@click.option("--exclude-free-text", is_flag=True, help="Null summary, description, sprint goal, and worklog comments")
+@click.option("--hash-user-pii", is_flag=True, help="Replace user display names with salted SHA-256 hashes")
+@click.option("--pii-salt", envvar="JIRAPIPE_PII_SALT", default=None, help="Salt for --hash-user-pii")
 @click.option(
     "--dest",
     type=click.Choice(["parquet", "s3", "postgres", "bigquery", "snowflake"]),
@@ -91,18 +378,19 @@ def audit(
 @click.option("--s3-endpoint-url", envvar="S3_ENDPOINT_URL", help="Optional custom S3 endpoint (R2/MinIO)")
 @click.option("--aws-region", envvar="AWS_REGION", help="Optional AWS region for --dest s3")
 @click.option("--postgres-dsn", envvar="POSTGRES_DSN", help="PostgreSQL DSN for --dest postgres")
-@click.option("--pg-schema", default="public", help="PostgreSQL target schema")
+@click.option("--pg-schema", envvar="PG_SCHEMA", default="public", show_default=True, help="PostgreSQL target schema")
 @click.option("--bq-project", envvar="BQ_PROJECT", help="GCP project ID for --dest bigquery")
-@click.option("--bq-dataset", envvar="BQ_DATASET", default="jirapipe", help="BigQuery dataset ID")
-@click.option("--bq-location", default="US", help="BigQuery dataset location")
+@click.option("--bq-dataset", envvar="BQ_DATASET", default="jirapipe", show_default=True, help="BigQuery dataset ID")
+@click.option("--bq-location", envvar="BQ_LOCATION", default="US", show_default=True, help="BigQuery dataset location")
 @click.option("--sf-account", envvar="SNOWFLAKE_ACCOUNT", help="Snowflake account identifier")
 @click.option("--sf-user", envvar="SNOWFLAKE_USER", help="Snowflake username")
 @click.option("--sf-password", envvar="SNOWFLAKE_PASSWORD", help="Snowflake password (if not using RSA key)")
 @click.option("--sf-private-key-path", envvar="SNOWFLAKE_PRIVATE_KEY_PATH", help="Path to PEM RSA private key")
+@click.option("--sf-private-key-pem", envvar="SNOWFLAKE_PRIVATE_KEY_PEM", help="Inline PEM RSA private key")
 @click.option("--sf-private-key-passphrase", envvar="SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", help="RSA key passphrase")
 @click.option("--sf-warehouse", envvar="SNOWFLAKE_WAREHOUSE", help="Snowflake virtual warehouse")
 @click.option("--sf-database", envvar="SNOWFLAKE_DATABASE", help="Snowflake database")
-@click.option("--sf-schema", envvar="SNOWFLAKE_SCHEMA", default="PUBLIC", help="Snowflake schema")
+@click.option("--sf-schema", envvar="SNOWFLAKE_SCHEMA", default="PUBLIC", show_default=True, help="Snowflake schema")
 @click.option("--sf-role", envvar="SNOWFLAKE_ROLE", help="Optional Snowflake role")
 @click.option("--license-key", envvar="JIRAPIPE_LICENSE_KEY", default=None, help="Offline Ed25519 license key")
 @click.option("--full-refresh", is_flag=True, help="Ignore saved watermark and re-sync from scratch")
@@ -118,6 +406,11 @@ def sync(
     projects: str,
     jql_filter: str | None,
     since_days: int | None,
+    max_runtime_minutes: float | None,
+    max_custom_field_columns: int,
+    exclude_free_text: bool,
+    hash_user_pii: bool,
+    pii_salt: str | None,
     dest: str,
     output_dir: str,
     partition_by_project: bool,
@@ -133,6 +426,7 @@ def sync(
     sf_user: str | None,
     sf_password: str | None,
     sf_private_key_path: str | None,
+    sf_private_key_pem: str | None,
     sf_private_key_passphrase: str | None,
     sf_warehouse: str | None,
     sf_database: str | None,
@@ -145,10 +439,28 @@ def sync(
 ) -> None:
     """Incrementally sync Jira & JSM Cloud into Parquet, S3/R2, Postgres, BigQuery, or Snowflake."""
     s, e, t = _resolve_jira_auth(site_url, email, api_token, auth_mode=auth_mode)
+    secrets = [
+        t,
+        license_key,
+        postgres_dsn,
+        sf_password,
+        sf_private_key_pem,
+        sf_private_key_passphrase,
+        pii_salt,
+    ]
+    if max_runtime_minutes is not None and (
+        not math.isfinite(max_runtime_minutes) or max_runtime_minutes <= 0
+    ):
+        raise click.UsageError("--max-runtime-minutes must be a finite positive number.")
+    if hash_user_pii and not (pii_salt and pii_salt.strip()):
+        raise click.UsageError(
+            "--hash-user-pii requires a non-empty --pii-salt or JIRAPIPE_PII_SALT."
+        )
+
     try:
         entitlements = verify_license_key(license_key, site_url=s)
     except LicenseError as exc:
-        raise click.ClickException(str(exc)) from exc
+        raise click.ClickException(_redact_secrets(str(exc), secrets)) from exc
 
     if dest not in entitlements.allowed_destinations:
         raise click.ClickException(
@@ -169,123 +481,115 @@ def sync(
         )
 
     proj_list = [p.strip() for p in projects.split(",") if p.strip()]
+    destination: object | None = None
 
-    with JiraClient(
-        s,
-        e,
-        t,
-        cloud_id=cloud_id,
-        scoped_token=scoped_token,
-        auth_mode=auth_mode,
-    ) as client:
-        if dest == "parquet":
-            destination = ParquetDestination(
-                output_dir,
-                partition_issues_by_project=partition_by_project,
-                deferred_compaction=True,
-            )
-            result = run_sync(
-                client,
-                destination,
-                entitlements,
-                projects=proj_list or None,
-                full_refresh=full_refresh,
-                include_jsm_slas=include_jsm_slas,
-                jql_filter=jql_filter,
-                since_days=since_days,
-            )
-        elif dest == "s3":
-            if not s3_uri:
-                raise click.ClickException("--s3-uri or JIRAPIPE_S3_URI is required for --dest s3.")
-            from jirapipe.destinations.s3_parquet import S3ParquetDestination
+    try:
+        with JiraClient(
+            s,
+            e,
+            t,
+            cloud_id=cloud_id,
+            scoped_token=scoped_token,
+            auth_mode=auth_mode,
+        ) as client:
+            if entitlements.sites and cloud_id and cloud_id.strip():
+                client.verify_cloud_id_binding()
 
-            s3_dest = S3ParquetDestination(
-                s3_uri=s3_uri,
-                partition_issues_by_project=partition_by_project,
-                region=aws_region,
-                endpoint_url=s3_endpoint_url,
-            )
-            result = run_sync(
-                client,
-                s3_dest,
-                entitlements,
-                projects=proj_list or None,
-                full_refresh=full_refresh,
-                include_jsm_slas=include_jsm_slas,
-                jql_filter=jql_filter,
-                since_days=since_days,
-            )
-        elif dest == "postgres":
-            if not postgres_dsn:
-                raise click.ClickException("--postgres-dsn or POSTGRES_DSN is required for --dest postgres.")
-            with PostgresDestination(postgres_dsn, schema=pg_schema) as pg_dest:
+            if dest == "parquet":
+                destination = ParquetDestination(
+                    output_dir,
+                    partition_issues_by_project=partition_by_project,
+                    deferred_compaction=True,
+                )
+            elif dest == "s3":
+                if not s3_uri:
+                    raise click.ClickException("--s3-uri or JIRAPIPE_S3_URI is required for --dest s3.")
+                from jirapipe.destinations.s3_parquet import S3ParquetDestination
+
+                destination = S3ParquetDestination(
+                    s3_uri=s3_uri,
+                    partition_issues_by_project=partition_by_project,
+                    region=aws_region,
+                    endpoint_url=s3_endpoint_url,
+                )
+            elif dest == "postgres":
+                if not postgres_dsn:
+                    raise click.ClickException("--postgres-dsn or POSTGRES_DSN is required for --dest postgres.")
+                destination = PostgresDestination(postgres_dsn, schema=pg_schema)
+            elif dest == "bigquery":
+                if not bq_project:
+                    raise click.ClickException("--bq-project or BQ_PROJECT is required for --dest bigquery.")
+                try:
+                    from jirapipe.destinations.bigquery import BigQueryDestination
+
+                    destination = BigQueryDestination(
+                        project_id=bq_project,
+                        dataset_id=bq_dataset,
+                        location=bq_location,
+                        deferred_merge=True,
+                    )
+                except ImportError as exc:
+                    raise click.ClickException(
+                        'BigQuery dependencies are not installed. Install with: pip install "jirapipe[bigquery]"'
+                    ) from exc
+            else:
+                if not sf_account or not sf_user or not sf_database:
+                    raise click.ClickException(
+                        "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
+                    )
+                try:
+                    from jirapipe.destinations.snowflake import SnowflakeDestination
+
+                    destination = SnowflakeDestination(
+                        account=sf_account,
+                        user=sf_user,
+                        database=sf_database,
+                        schema=sf_schema,
+                        warehouse=sf_warehouse,
+                        role=sf_role,
+                        password=sf_password,
+                        private_key_path=sf_private_key_path,
+                        private_key_pem=sf_private_key_pem,
+                        private_key_passphrase=sf_private_key_passphrase,
+                        deferred_merge=True,
+                    )
+                except ImportError as exc:
+                    raise click.ClickException(
+                        'Snowflake dependencies are not installed. Install with: pip install "jirapipe[snowflake]"'
+                    ) from exc
+
+            try:
                 result = run_sync(
                     client,
-                    pg_dest,
+                    destination,  # type: ignore[arg-type]
                     entitlements,
                     projects=proj_list or None,
                     full_refresh=full_refresh,
                     include_jsm_slas=include_jsm_slas,
                     jql_filter=jql_filter,
                     since_days=since_days,
+                    max_runtime_minutes=max_runtime_minutes,
+                    max_custom_field_columns=max_custom_field_columns,
+                    exclude_free_text=exclude_free_text,
+                    hash_user_pii=hash_user_pii,
+                    pii_salt=pii_salt,
                 )
-        elif dest == "bigquery":
-            if not bq_project:
-                raise click.ClickException("--bq-project or BQ_PROJECT is required for --dest bigquery.")
-            from jirapipe.destinations.bigquery import BigQueryDestination
-
-            bq_dest = BigQueryDestination(
-                project_id=bq_project,
-                dataset_id=bq_dataset,
-                location=bq_location,
-                deferred_merge=True,
-            )
-            result = run_sync(
-                client,
-                bq_dest,
-                entitlements,
-                projects=proj_list or None,
-                full_refresh=full_refresh,
-                include_jsm_slas=include_jsm_slas,
-                jql_filter=jql_filter,
-                since_days=since_days,
-            )
-        else:
-            if not sf_account or not sf_user or not sf_database:
-                raise click.ClickException(
-                    "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
-                )
-            from jirapipe.destinations.snowflake import SnowflakeDestination
-
-            with SnowflakeDestination(
-                account=sf_account,
-                user=sf_user,
-                database=sf_database,
-                schema=sf_schema,
-                warehouse=sf_warehouse,
-                role=sf_role,
-                password=sf_password,
-                private_key_path=sf_private_key_path,
-                private_key_passphrase=sf_private_key_passphrase,
-                deferred_merge=True,
-            ) as sf_dest:
-                result = run_sync(
-                    client,
-                    sf_dest,
-                    entitlements,
-                    projects=proj_list or None,
-                    full_refresh=full_refresh,
-                    include_jsm_slas=include_jsm_slas,
-                    jql_filter=jql_filter,
-                    since_days=since_days,
-                )
-        hosts = sorted(client.contacted_hosts)
+            finally:
+                close_fn = getattr(destination, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            hosts = sorted(client.contacted_hosts)
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(_format_error(exc, extra_secrets=secrets)) from exc
 
     summary: dict[str, object] = {
         "source_key": result.source_key,
         "tier": result.tier,
         "issues_fetched": result.issues_fetched,
         "truncated_by_tier_limit": result.truncated_by_tier_limit,
+        "timed_out": result.timed_out,
         "counts": result.counts,
         "watermark_utc": result.watermark_utc.isoformat() if result.watermark_utc else None,
         "license_expires_in_days": entitlements.days_until_expiry,
@@ -300,6 +604,12 @@ def sync(
             err=True,
         )
         sys.exit(2)
+    if result.timed_out:
+        click.echo(
+            "[JiraPipe] Paused cleanly at --max-runtime-minutes budget; re-run to resume from saved watermark.",
+            err=True,
+        )
+        sys.exit(3)
 
 
 @main.command("license-info")
@@ -307,26 +617,12 @@ def sync(
 @click.option("--site-url", envvar="JIRA_SITE_URL", default=None, help="Optional Jira site URL to validate binding")
 def license_info(license_key: str | None, site_url: str | None) -> None:
     """Verify and inspect an offline JiraPipe Ed25519 license key."""
-    try:
-        ent = verify_license_key(license_key, site_url=site_url)
-    except LicenseError as exc:
-        click.echo(f"INVALID: {exc}", err=True)
-        sys.exit(1)
+    _emit_license_info(license_key, site_url)
 
-    click.echo(
-        json.dumps(
-            {
-                "tier": ent.tier,
-                "org": ent.org,
-                "max_issues": ent.max_issues,
-                "allowed_destinations": list(ent.allowed_destinations),
-                "changelog_history": ent.changelog_history,
-                "customfield_ddl": ent.customfield_ddl,
-                "jsm_slas": ent.jsm_slas,
-                "expires_at": ent.expires_at,
-                "days_until_expiry": ent.days_until_expiry,
-                "site": ent.site,
-            },
-            indent=2,
-        )
-    )
+
+@main.command("check-license")
+@click.option("--license-key", envvar="JIRAPIPE_LICENSE_KEY", default=None, help="License key to inspect")
+@click.option("--site-url", envvar="JIRA_SITE_URL", default=None, help="Optional Jira site URL to validate binding")
+def check_license(license_key: str | None, site_url: str | None) -> None:
+    """Alias for `license-info`."""
+    _emit_license_info(license_key, site_url)

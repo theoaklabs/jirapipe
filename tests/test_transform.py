@@ -35,14 +35,14 @@ def test_reconstruct_field_history_synthesizes_initial_state():
     by_id = {r["history_id"]: r for r in rows}
 
     # Initial status reconstructed from earliest transition (id=10 -> fromString='To Do')
-    init_status = by_id["ENG-100:created:status"]
+    init_status = by_id["100:created:status"]
     assert init_status["is_initial_state"] is True
     assert init_status["to_string"] == "To Do"
     assert init_status["changed_at"] == datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 
     # Unmodified core fields snapshot current value as initial state
-    assert by_id["ENG-100:created:priority"]["to_string"] == "High"
-    assert by_id["ENG-100:created:issuetype"]["to_string"] == "Story"
+    assert by_id["100:created:priority"]["to_string"] == "High"
+    assert by_id["100:created:issuetype"]["to_string"] == "Story"
 
     # Real transitions preserved in chronological order
     real = [r for r in rows if not r["is_initial_state"]]
@@ -161,9 +161,9 @@ def test_reconstruct_field_history_skips_empty_string_initial_state():
 
     rows = reconstruct_field_history(issue, histories, synced_at=datetime(2026, 12, 10, tzinfo=timezone.utc))
     init_ids = {r["history_id"] for r in rows if r["is_initial_state"]}
-    assert "ENG-101:created:description" not in init_ids
-    assert "ENG-101:created:customfield_10050" not in init_ids
-    assert "ENG-101:created:status" in init_ids
+    assert "101:created:description" not in init_ids
+    assert "101:created:customfield_10050" not in init_ids
+    assert "101:created:status" in init_ids
 
 
 def test_transform_normalizes_timestamptz_and_falls_back_to_text_on_mixed_types():

@@ -12,7 +12,20 @@ permissions:
   attestations: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev,bigquery,snowflake]"
+      - name: Run pytest
+        run: pytest -q
+
   build-and-attest:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +46,10 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern=v{{major}}
+          labels: |
+            org.opencontainers.image.licenses=LicenseRef-OakLabs-Source-Available
+            org.opencontainers.image.url=https://www.theoaklabs.com/jirapipe
+            org.opencontainers.image.description=Zero-egress Customer-VPC Docker runner syncing Jira & JSM Cloud into Postgres, Parquet, S3/R2, BigQuery, and Snowflake.
 
       - name: Build and push container image
         id: push

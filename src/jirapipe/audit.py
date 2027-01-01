@@ -1,12 +1,14 @@
-"""Local trailing-30-day Jira Cloud audit estimator (free mode, zero outbound phone-home)."""
+"""Local trailing-window Jira Cloud audit estimator (free mode, zero outbound phone-home)."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
-from typing import Any
+from datetime import datetime, timedelta, timezone
 
 from jirapipe.jira_client import JiraClient
+from jirapipe.pipeline import validate_project_keys
+from jirapipe.transform import parse_jira_timestamp
 
 
 @dataclass
@@ -18,12 +20,14 @@ class AuditReport:
     changelog_field_items_30d: int
     worklogs_30d: int
     custom_fields_count: int
-    active_users_estimate: int
+    active_users_estimate: int | None
     estimated_monthly_mar: int
     estimated_fivetran_monthly_usd: float
-    estimated_alphaserve_yearly_usd: int
+    estimated_alphaserve_yearly_usd: int | None
     recommended_jirapipe_tier: str
     recommended_jirapipe_monthly_usd: int
+    days: int = 30
+    truncated_by_max_issues: bool = False
 
 
 def estimate_alpha_serve_yearly_usd(user_count: int) -> int:
@@ -63,42 +67,80 @@ def recommend_jirapipe_tier(issue_count_30d: int) -> tuple[str, int]:
 def run_audit(
     client: JiraClient,
     projects: list[str] | None = None,
+    days: int = 30,
+    max_issues: int | None = None,
 ) -> AuditReport:
-    """Inspect trailing-30-day Jira Cloud activity and estimate MAR / connector spend."""
+    """Inspect trailing-window Jira Cloud activity and estimate MAR / connector spend."""
+    if days < 1 or days > 3650:
+        raise ValueError("days must be between 1 and 3650.")
+    if max_issues is not None and max_issues < 1:
+        raise ValueError("max_issues must be a positive integer.")
+
     fields_meta = client.get_fields()
     custom_fields_count = sum(
         1 for f in fields_meta if str(f.get("id") or "").startswith("customfield_")
     )
     active_users = client.get_active_user_count_estimate()
 
-    proj_list = [p.strip() for p in (projects or []) if p.strip()]
+    proj_list = validate_project_keys(projects)
     if proj_list:
-        joined = ", ".join(proj_list)
-        jql = f"project in ({joined}) AND updated >= -30d ORDER BY updated ASC"
+        joined = ", ".join(f'"{p}"' for p in proj_list)
+        jql = f"project in ({joined}) AND updated >= -{int(days)}d ORDER BY updated ASC"
     else:
-        jql = "updated >= -30d ORDER BY updated ASC"
+        jql = f"updated >= -{int(days)}d ORDER BY updated ASC"
 
+    cutoff_utc = datetime.now(timezone.utc) - timedelta(days=days)
     issues_count = 0
     changelog_events = 0
     changelog_items = 0
     worklogs_count = 0
+    truncated = False
 
     for issue in client.iter_issues_jql(jql, expand_changelog=True, page_size=100):
+        if max_issues is not None and issues_count >= max_issues:
+            truncated = True
+            break
         issues_count += 1
-        key = str(issue.get("key") or "")
-        histories = client.get_full_changelog(key, issue.get("changelog"))
-        changelog_events += len(histories)
+        issue_ref = str(issue.get("id") or issue.get("key") or "")
+        histories = client.get_full_changelog(issue_ref, issue.get("changelog"))
         for hist in histories:
+            hist_ts = parse_jira_timestamp(hist.get("created"))
+            if hist_ts is not None and hist_ts < cutoff_utc:
+                continue
+            changelog_events += 1
             changelog_items += len(hist.get("items") or [])
+
         wl_obj = (issue.get("fields") or {}).get("worklog")
         if isinstance(wl_obj, dict):
-            worklogs_count += int(wl_obj.get("total", len(wl_obj.get("worklogs") or [])))
+            inline_wls = list(wl_obj.get("worklogs") or [])
+            try:
+                wl_total = int(wl_obj.get("total") or 0)
+            except (TypeError, ValueError):
+                wl_total = len(inline_wls)
+            wls = (
+                client.get_full_worklogs(issue_ref, wl_obj)
+                if wl_total > len(inline_wls)
+                else inline_wls
+            )
+            for wl in wls:
+                wl_ts = (
+                    parse_jira_timestamp(wl.get("updated"))
+                    or parse_jira_timestamp(wl.get("created"))
+                    or parse_jira_timestamp(wl.get("started"))
+                )
+                if wl_ts is not None and wl_ts < cutoff_utc:
+                    continue
+                worklogs_count += 1
 
     # Conservative Fivetran-style MAR: active issues + expanded field-history rows + worklogs.
     estimated_mar = issues_count + changelog_items + worklogs_count
     estimated_fivetran_usd = estimate_fivetran_monthly_usd(estimated_mar)
 
-    alpha_yearly = estimate_alpha_serve_yearly_usd(active_users)
+    alpha_yearly = (
+        estimate_alpha_serve_yearly_usd(active_users)
+        if active_users is not None
+        else None
+    )
     rec_tier, rec_usd = recommend_jirapipe_tier(issues_count)
 
     return AuditReport(
@@ -115,6 +157,8 @@ def run_audit(
         estimated_alphaserve_yearly_usd=alpha_yearly,
         recommended_jirapipe_tier=rec_tier,
         recommended_jirapipe_monthly_usd=rec_usd,
+        days=days,
+        truncated_by_max_issues=truncated,
     )
 
 
@@ -127,34 +171,49 @@ def format_audit_report(report: AuditReport, as_json: bool = False) -> str:
         "(paid acct incremental MAR ~$0.50/1K; $0 only while total acct <500K MAR)"
     )
 
-    if report.active_users_estimate <= 10:
-        alphaserve_line = "  Est. Alpha Serve Spend:   $0/yr (free on Atlassian Marketplace for 1-10 Jira users)"
+    if report.active_users_estimate is None or report.estimated_alphaserve_yearly_usd is None:
+        users_line = "  Active Jira Users (est.): unavailable (token lacks Browse Users permission)"
+        alphaserve_line = (
+            "  Est. Alpha Serve Spend:   unavailable (requires Browse Users permission)"
+        )
+    elif report.active_users_estimate <= 10:
+        users_line = f"  Active Jira Users (est.): {report.active_users_estimate:,}"
+        alphaserve_line = (
+            "  Est. Alpha Serve Spend:   $0/yr (free on Atlassian Marketplace for 1-10 Jira users)"
+        )
     elif report.active_users_estimate > 500:
+        users_line = f"  Active Jira Users (est.): {report.active_users_estimate:,}"
         alphaserve_line = (
             f"  Est. Alpha Serve Spend:   ~${report.estimated_alphaserve_yearly_usd:,}+/yr "
             f"(${report.estimated_alphaserve_yearly_usd / 12:,.0f}+/mo by Jira seat tier)"
         )
     else:
+        users_line = f"  Active Jira Users (est.): {report.active_users_estimate:,}"
         alphaserve_line = (
             f"  Est. Alpha Serve Spend:   ~${report.estimated_alphaserve_yearly_usd:,}/yr "
             f"(${report.estimated_alphaserve_yearly_usd / 12:,.0f}/mo by Jira seat tier)"
         )
 
+    cap_note = " (capped by --max-issues)" if report.truncated_by_max_issues else ""
     lines = [
-        "JiraPipe Local MAR & Cost Audit (Trailing 30 Days)",
+        f"JiraPipe Local MAR & Cost Audit (Trailing {report.days} Days){cap_note}",
         f"  Site:                     {report.site_url}",
         f"  Scope:                    {scope}",
-        f"  Active Issues (30d):      {report.active_issues_30d:,}",
-        f"  Changelog Events (30d):   {report.changelog_events_30d:,}",
+        f"  Active Issues ({report.days}d):      {report.active_issues_30d:,}",
+        f"  Changelog Events ({report.days}d):   {report.changelog_events_30d:,}",
         f"  Field History Items:      {report.changelog_field_items_30d:,}",
-        f"  Worklog Rows (30d):       {report.worklogs_30d:,}",
+        f"  Worklog Rows ({report.days}d):       {report.worklogs_30d:,}",
         f"  Custom Fields Detected:   {report.custom_fields_count:,}",
-        f"  Active Jira Users (est.): {report.active_users_estimate:,}",
+        users_line,
         "",
         "Cost Comparison (Zero-Egress Customer-VPC vs. Hosted Connectors):",
         f"  Est. Monthly Active Rows: {report.estimated_monthly_mar:,} MAR (steady-state; full backfill spikes higher)",
         fivetran_line,
         alphaserve_line,
-        f"  JiraPipe Flat VPC Runner: ${report.recommended_jirapipe_monthly_usd}/mo ({report.recommended_jirapipe_tier} tier, $0/MAR, unlimited seats)",
+        (
+            f"  JiraPipe Flat VPC Runner: ${report.recommended_jirapipe_monthly_usd}/mo "
+            f"({report.recommended_jirapipe_tier} tier, $0/MAR, unlimited seats; "
+            f"based on {report.days}d active issues, full historical backfill may need a higher tier)"
+        ),
     ]
     return "\n".join(lines)

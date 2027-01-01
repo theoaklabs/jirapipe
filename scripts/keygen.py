@@ -44,11 +44,14 @@ def sign_license(
     org: str,
     days: int,
     site: str | None = None,
+    sites: list[str] | None = None,
 ) -> str:
     """Sign an offline JP1.<payload>.<signature> license key."""
     tier_norm = tier.strip().lower()
     if tier_norm not in {"starter", "team", "scale"}:
         raise ValueError(f"Unsupported tier '{tier}'. Expected starter, team, or scale.")
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1 or days > 3650:
+        raise ValueError("days must be an integer between 1 and 3650.")
 
     private_key = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
     if not isinstance(private_key, Ed25519PrivateKey):
@@ -56,15 +59,19 @@ def sign_license(
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     expires = now + timedelta(days=days)
-    payload: dict[str, str] = {
+    payload: dict[str, object] = {
         "v": "1",
         "tier": tier_norm,
         "org": org.strip(),
         "issued_at": now.isoformat(),
         "expires_at": expires.isoformat(),
     }
-    if site:
-        payload["site"] = site.strip().lower()
+    if sites:
+        norm_sites = sorted({s.strip().rstrip(".").lower() for s in sites if s and s.strip()})
+        if norm_sites:
+            payload["sites"] = norm_sites
+    elif site:
+        payload["site"] = site.strip().rstrip(".").lower()
 
     payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     payload_b64 = _b64url_encode(payload_bytes)
@@ -85,6 +92,7 @@ def main() -> None:
     p_sign.add_argument("--org", required=True, help="Customer organization name")
     p_sign.add_argument("--days", type=int, default=365, help="Validity duration in days")
     p_sign.add_argument("--site", default=None, help="Optional Jira Cloud site domain constraint")
+    p_sign.add_argument("--sites", default=None, help="Optional comma-separated Jira Cloud site domains")
 
     args = parser.parse_args()
     if args.command == "init-keys":
@@ -92,7 +100,8 @@ def main() -> None:
         print(f"PRIVATE_KEY_SAVED={args.private_out}")
         print(f"PUBLIC_KEY_B64={pub_b64}")
     elif args.command == "sign":
-        token = sign_license(args.private_key, args.tier, args.org, args.days, args.site)
+        sites_list = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
+        token = sign_license(args.private_key, args.tier, args.org, args.days, args.site, sites=sites_list)
         print(token)
 
 

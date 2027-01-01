@@ -108,18 +108,38 @@ class ParquetDestination:
             return {}
         return json.loads(self.state_path.read_text(encoding="utf-8"))
 
+    def list_source_keys(self) -> list[str]:
+        return list(self._load_state().keys())
+
+    def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
+        state = self._load_state()
+        entry = state.get(source_key)
+        return dict(entry) if isinstance(entry, dict) else None
+
     def get_watermark(self, source_key: str) -> datetime | None:
         state = self._load_state()
         raw = (state.get(source_key) or {}).get("watermark_utc")
         return parse_jira_timestamp(raw)
 
-    def save_watermark(self, source_key: str, watermark_utc: datetime, synced_issues: int) -> None:
+    def save_watermark(
+        self,
+        source_key: str,
+        watermark_utc: datetime,
+        synced_issues: int,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         state = self._load_state()
-        state[source_key] = {
+        entry: dict[str, Any] = {
             "watermark_utc": watermark_utc.astimezone(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "last_run_issues": synced_issues,
         }
+        if metadata:
+            for k, v in metadata.items():
+                if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
+                    entry[k] = v
+        state[source_key] = entry
         self._atomic_write_text(self.state_path, json.dumps(state, indent=2, sort_keys=True))
 
     @staticmethod

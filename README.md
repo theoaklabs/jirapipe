@@ -33,7 +33,7 @@ JiraPipe runs entirely inside your own VPC, Kubernetes cluster, or GitHub Action
 
 ## Analytics Starter Pack (`sql/`)
 
-Drop-in queries compatible with DuckDB (on Parquet/S3), PostgreSQL, BigQuery, and Snowflake:
+Drop-in starter queries tuned for Postgres and DuckDB (with BigQuery `TIMESTAMP_DIFF` and Snowflake `DATEDIFF` dialect adaptations noted in `sql/`):
 
 - [`sql/time_in_status.sql`](sql/time_in_status.sql): Exact hours and days per status using `is_initial_state = TRUE` + `LEAD()`.
 - [`sql/cycle_and_lead_time.sql`](sql/cycle_and_lead_time.sql): Lead time (`created_at -> resolved_at`) and active cycle time (`In Progress -> resolved_at`).
@@ -59,6 +59,7 @@ docker run --rm \
 Test initial-state history, custom fields, and JSM SLAs on recent tickets with `--since-days 14` and zero license key:
 
 ```bash
+mkdir -p "$PWD/out"
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/out:/data/out" \
   -e JIRA_SITE_URL="https://your-org.atlassian.net" \
   -e JIRA_EMAIL="bot@your-org.com" \
@@ -98,6 +99,12 @@ docker run --rm \
 
 Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`) or copy [examples/github-actions/jirapipe-sync.yml](examples/github-actions/jirapipe-sync.yml) into `.github/workflows/jirapipe-sync.yml`.
 
+### 6. Preflight Check (`doctor`), Privacy Flags & Exit Codes
+
+- **Preflight check:** Run `jirapipe doctor` (alias `verify-auth`) to validate Jira credentials, timezone, custom fields, JQL access, and optional JSM permissions before scheduling a sync. Check version anytime with `jirapipe --version`.
+- **Privacy & schema controls:** Use `--exclude-free-text` to null summary, description, sprint goal, and worklog comments; `--hash-user-pii` with `JIRAPIPE_PII_SALT` to replace user display names with salted SHA-256 hashes; and `--max-custom-field-columns` (default `150`, overflow stays in `custom_fields_json`).
+- **Exit codes:** `0` success, `1` error (secrets redacted), `2` tier issue cap reached (watermark not advanced), `3` graceful pause at `--max-runtime-minutes` (re-run to resume from saved watermark).
+
 ## 30-Second Security Verification (Zero-Trust / InfoSec)
 
 1. **Verify Signed Image Provenance & SBOM:**
@@ -107,7 +114,7 @@ Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`
 2. **Audit Outbound Egress Live:** Pass `--log-http-hosts` to confirm every HTTP request goes strictly to your Jira Cloud host.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.1.0
+   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.0
    ```
 4. **Least-Privilege Jira Token:** Create a dedicated Jira user/bot with **Browse Projects** read-only access only (or pass `--scoped-token` / `--cloud-id`). Never use a Jira Admin token.
 

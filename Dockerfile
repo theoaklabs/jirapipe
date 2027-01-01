@@ -17,10 +17,12 @@ COPY src ./src
 COPY sql ./sql
 
 RUN pip install --no-cache-dir ".[bigquery,snowflake]" \
+    && rm -rf /app/build /app/src/*.egg-info \
     && groupadd --system jirapipe \
     && useradd --system --gid jirapipe --create-home --shell /bin/sh jirapipe \
     && mkdir -p /data \
-    && chown -R jirapipe:jirapipe /app /data
+    && chown -R root:root /app \
+    && chown -R jirapipe:jirapipe /data
 
 USER jirapipe
 WORKDIR /data
