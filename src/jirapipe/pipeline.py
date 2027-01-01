@@ -140,8 +140,11 @@ def format_jql_watermark(watermark_utc: datetime, tz_name: str, overlap_minutes:
     except OverflowError:
         pass
 
-    local_dt = shifted_utc.astimezone(tz)
-    return local_dt.strftime("%Y-%m-%d %H:%M")
+    try:
+        local_dt = shifted_utc.astimezone(tz)
+    except OverflowError:
+        local_dt = shifted_utc
+    return f"{local_dt.year:04d}-{local_dt.month:02d}-{local_dt.day:02d} {local_dt.hour:02d}:{local_dt.minute:02d}"
 
 
 def build_incremental_jql(
