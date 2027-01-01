@@ -13,7 +13,7 @@ JiraPipe runs entirely inside your own VPC, Kubernetes cluster, or GitHub Action
 
 ## Architecture Guarantees
 
-- **Zero Outbound Phone-Home:** Only communicates with your configured Jira Cloud site (`*.atlassian.net` or scoped `api.atlassian.com/ex/jira/{cloudId}`) and your target destination. Verify every host live with `--log-http-hosts`.
+- **Zero Outbound Phone-Home:** Only communicates with your configured Jira Cloud site (`*.atlassian.net` or scoped `api.atlassian.com/ex/jira/{cloudId}`) and your target destination. Verify Jira HTTP hostnames live with `--log-http-hosts`.
 - **Jira Cloud v3 Pagination & Backoff:** Uses `POST /rest/api/3/search/jql` (`nextPageToken`), respects `429 Retry-After` headers, pre-filters JSM projects before SLA calls, and sub-paginates `/rest/api/3/issue/{key}/changelog` and `/worklog`.
 - **Initial State Reconstruction:** Synthesizes `issue_created` rows (`is_initial_state = true`) alongside every changelog delta in `issue_field_history`, so time-in-status and historical sprint/assignee queries work accurately from Day 1.
 - **Deterministic `customfield_*` DDL Evolution:** Infers column types deterministically from `/rest/api/3/field` metadata and evolves Postgres, BigQuery, Snowflake, and Parquet schemas cleanly without cross-batch type drift.
@@ -107,14 +107,15 @@ Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`
 
 ## 30-Second Security Verification (Zero-Trust / InfoSec)
 
-1. **Verify Signed Image Provenance & SBOM:**
+1. **Verify Signed Image Provenance & SBOM (and Pin by Digest for High Assurance):**
    ```bash
    gh attestation verify oci://ghcr.io/theoaklabs/jirapipe:v1 --owner theoaklabs
    ```
-2. **Audit Outbound Egress Live:** Pass `--log-http-hosts` to confirm every HTTP request goes strictly to your Jira Cloud host.
-3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
+   For immutable deployments, pin the image reference to `ghcr.io/theoaklabs/jirapipe@sha256:<digest>` (the prebuilt GHCR image targets `linux/amd64`; use the 60-second self-build below for ARM64 or custom architectures).
+2. **Audit Outbound Egress Live:** Pass `--log-http-hosts` to `audit`, `doctor`/`verify-auth`, or `sync` to print every Jira HTTP hostname contacted (including configured proxy host; destination SDK traffic goes strictly to your configured destination).
+3. **Self-Build in 60 Seconds:** Prefer building inside your own registry (or on ARM64 runners)?
    ```bash
-   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.5
+   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.6
    ```
 4. **Least-Privilege Jira Token:** Create a dedicated Jira user/bot with **Browse Projects** read-only access only (or pass `--scoped-token` / `--cloud-id`). Never use a Jira Admin token.
 

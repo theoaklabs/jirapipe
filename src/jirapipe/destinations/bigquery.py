@@ -13,16 +13,82 @@ from typing import Any
 
 from google.cloud import bigquery
 
-from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
+from jirapipe.destinations.parquet import _encode_bytes_for_text, _extract_pk_ci
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
 
 _BQ_INT64_MIN = -(1 << 63)
 _BQ_INT64_MAX = (1 << 63) - 1
+_BQ_BIGNUMERIC_MAX = Decimal(
+    "578960446186580977117854925043439539266.34992332820282019728792003956564819967"
+)
+_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*(\d+)\Z")
 _BQ_TYPE_ALIASES: dict[str, str] = {
     "FLOAT": "FLOAT64",
     "BOOLEAN": "BOOL",
     "INTEGER": "INT64",
+    "DECIMAL": "NUMERIC",
+    "BIGDECIMAL": "BIGNUMERIC",
 }
+
+
+def _parse_strict_int_str(raw: str, min_v: int, max_v: int) -> int | None:
+    s_val = raw.strip()
+    m = _STRICT_INT_STR_RE.match(s_val)
+    if not m:
+        return None
+    sign, digits = m.group(1), m.group(2)
+    if len(digits) > 45:
+        return None
+    iv = int(sign + digits)
+    return iv if (min_v <= iv <= max_v) else None
+
+
+def _serialize_bq_numeric(val: Any, ftype: str) -> str | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        if val.bit_length() > 260:
+            return None
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        d = Decimal(str(val))
+    elif isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, str):
+        s_val = val.strip()
+        if not s_val or len(s_val) > 100:
+            return None
+        try:
+            d = Decimal(s_val)
+        except (InvalidOperation, ValueError):
+            return None
+    else:
+        s_val = str(val).strip()
+        if not s_val or len(s_val) > 100:
+            return None
+        try:
+            d = Decimal(s_val)
+        except (InvalidOperation, ValueError):
+            return None
+    if not d.is_finite():
+        return None
+    if d.is_zero():
+        return "0"
+    max_adj = 28 if ftype == "NUMERIC" else 37
+    max_scale = 9 if ftype == "NUMERIC" else 38
+    adj = d.adjusted()
+    if adj > max_adj or adj < -max_scale:
+        return None
+    exp = d.as_tuple().exponent
+    dn = d.normalize() if (isinstance(exp, int) and exp < -max_scale) else d
+    nexp = dn.as_tuple().exponent
+    if not isinstance(nexp, int) or nexp < -max_scale:
+        return None
+    if ftype == "BIGNUMERIC" and abs(dn) > _BQ_BIGNUMERIC_MAX:
+        return None
+    return format(dn, "f")
 
 
 def _safe_decimal_to_int(val: Decimal, min_v: int, max_v: int) -> int | None:
@@ -200,7 +266,8 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         if val is None:
             out[sf.name] = None
             continue
-        ftype = (sf.field_type or "").upper()
+        raw_ftype = (sf.field_type or "").upper()
+        ftype = _BQ_TYPE_ALIASES.get(raw_ftype, raw_ftype)
         if ftype == "STRING":
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
@@ -237,16 +304,8 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 else:
                     out[sf.name] = None
         elif ftype in {"NUMERIC", "BIGNUMERIC"}:
-            if isinstance(val, bool):
-                out[sf.name] = None
-            else:
-                try:
-                    d = val if isinstance(val, Decimal) else Decimal(str(val).strip())
-                    max_adj = 28 if ftype == "NUMERIC" else 37
-                    out[sf.name] = str(d) if (d.is_finite() and (d.is_zero() or d.adjusted() <= max_adj)) else None
-                except (InvalidOperation, ValueError):
-                    out[sf.name] = None
-        elif ftype in {"FLOAT64", "FLOAT"}:
+            out[sf.name] = _serialize_bq_numeric(val, ftype)
+        elif ftype == "FLOAT64":
             if isinstance(val, bool):
                 out[sf.name] = None
             else:
@@ -255,7 +314,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                     out[sf.name] = fval if math.isfinite(fval) else None
                 except (TypeError, ValueError, OverflowError):
                     out[sf.name] = None
-        elif ftype in {"INT64", "INTEGER"}:
+        elif ftype == "INT64":
             if isinstance(val, bool):
                 out[sf.name] = None
             elif isinstance(val, float):
@@ -266,20 +325,15 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                     out[sf.name] = None
             elif isinstance(val, Decimal):
                 out[sf.name] = _safe_decimal_to_int(val, _BQ_INT64_MIN, _BQ_INT64_MAX)
+            elif isinstance(val, str):
+                out[sf.name] = _parse_strict_int_str(val, _BQ_INT64_MIN, _BQ_INT64_MAX)
             else:
                 try:
-                    if isinstance(val, str):
-                        s_val = val.strip()
-                        if len(s_val) > 45:
-                            out[sf.name] = None
-                            continue
-                        iv = int(s_val)
-                    else:
-                        iv = int(val)
+                    iv = int(val)
                     out[sf.name] = iv if (_BQ_INT64_MIN <= iv <= _BQ_INT64_MAX) else None
                 except (TypeError, ValueError, OverflowError):
                     out[sf.name] = None
-        elif ftype in {"BOOL", "BOOLEAN"}:
+        elif ftype == "BOOL":
             if isinstance(val, bool):
                 out[sf.name] = val
             elif isinstance(val, int) and val in (0, 1):
@@ -297,13 +351,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         elif isinstance(val, (dict, list)):
             out[sf.name] = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
         elif isinstance(val, (bytes, bytearray)):
-            import base64
-
-            raw_b = bytes(val)
-            try:
-                out[sf.name] = raw_b.decode("utf-8")
-            except UnicodeDecodeError:
-                out[sf.name] = f"base64:{base64.b64encode(raw_b).decode('ascii')}"
+            out[sf.name] = _encode_bytes_for_text(bytes(val))
         else:
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
@@ -519,11 +567,7 @@ class BigQueryDestination:
         deduped_by_pk: dict[str, dict[str, Any]] = {}
         pk_low = pk.lower()
         for row in rows:
-            if pk in row:
-                key = row[pk]
-            else:
-                key = next((v for k, v in row.items() if str(k).lower() == pk_low), None)
-            pk_key = _pk_str(key)
+            pk_key = _extract_pk_ci(row, pk)
             if not pk_key:
                 continue
             deduped_by_pk[pk_key] = row
@@ -577,14 +621,14 @@ class BigQueryDestination:
                 else:
                     self._pending_customfield_types[fid] = "TEXT"
             if batch.issues:
-                valid_issues = [r for r in batch.issues if _pk_str(r.get("issue_id"))]
+                valid_issues = [r for r in batch.issues if _extract_pk_ci(r, "issue_id")]
                 if valid_issues:
                     self._pending_rows.setdefault("issues", []).extend(valid_issues)
                 counts["issues"] = len(valid_issues)
             for table_name, (pk, _) in BQ_TABLE_SCHEMAS.items():
                 if table_name == "issues":
                     continue
-                rows = [r for r in getattr(batch, table_name, []) if _pk_str(r.get(pk))]
+                rows = [r for r in getattr(batch, table_name, []) if _extract_pk_ci(r, pk)]
                 if rows:
                     self._pending_rows.setdefault(table_name, []).extend(rows)
                     counts[table_name] = len(rows)

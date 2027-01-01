@@ -146,10 +146,17 @@ def init_keys(private_out: Path, *, force: bool = False) -> str:
             fh.write(private_pem)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, private_out)
-    except Exception:
+        if force:
+            os.replace(tmp_path, private_out)
+        else:
+            try:
+                os.link(tmp_path, private_out)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f"Private key file '{private_out}' already exists. Pass --force to overwrite."
+                ) from exc
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise
 
     pub_raw = private_key.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,

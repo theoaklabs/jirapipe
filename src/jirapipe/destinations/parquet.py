@@ -57,10 +57,18 @@ def _pk_str(val: Any) -> str:
     return "" if not s.strip() else s
 
 
+def _extract_pk_ci(row: dict[str, Any], pk: str) -> str:
+    if pk in row:
+        return _pk_str(row[pk])
+    pk_low = pk.lower()
+    val = next((v for k, v in row.items() if str(k).lower() == pk_low), None)
+    return _pk_str(val)
+
+
 def _encode_bytes_for_text(raw_b: bytes) -> str:
     try:
         decoded = raw_b.decode("utf-8")
-        if decoded.startswith("base64:"):
+        if "\x00" in decoded or decoded.startswith("base64:"):
             return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
         return decoded
     except UnicodeDecodeError:

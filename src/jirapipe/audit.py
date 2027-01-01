@@ -108,11 +108,10 @@ def run_audit(
             break
         issues_count += 1
         raw_issue_id = issue.get("id")
-        issue_ref = (
-            str(raw_issue_id)
-            if raw_issue_id is not None and str(raw_issue_id) != ""
-            else str(issue.get("key") or "")
-        )
+        clean_issue_id = str(raw_issue_id).strip() if raw_issue_id is not None else ""
+        raw_issue_key = issue.get("key")
+        clean_issue_key = str(raw_issue_key).strip() if raw_issue_key is not None else ""
+        issue_ref = clean_issue_id if clean_issue_id else clean_issue_key
         histories = client.get_full_changelog(issue_ref, issue.get("changelog"))
         seen_hist_ids: set[str] = set()
         for hist in histories:

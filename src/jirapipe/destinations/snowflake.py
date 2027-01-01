@@ -13,17 +13,87 @@ from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 
-from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
+from jirapipe.destinations.parquet import _encode_bytes_for_text, _extract_pk_ci
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps, parse_jira_timestamp
 
 _SF_INT_MAX = 10**38 - 1
 _SF_INT_MIN = -_SF_INT_MAX
+_SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z")
+_STRICT_INT_STR_RE = re.compile(r"\A([+-]?)0*(\d+)\Z")
 _SF_TYPE_ALIASES: dict[str, str] = {
     "TEXT": "VARCHAR",
     "FLOAT": "DOUBLE",
     "FLOAT4": "DOUBLE",
     "FLOAT8": "DOUBLE",
 }
+
+
+def _parse_strict_sf_int_str(raw: str) -> int | None:
+    s_val = raw.strip()
+    m = _STRICT_INT_STR_RE.match(s_val)
+    if not m:
+        return None
+    sign, digits = m.group(1), m.group(2)
+    if len(digits) > 45:
+        return None
+    iv = int(sign + digits)
+    return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
+
+
+def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
+    if isinstance(val, bool) or not (1 <= p <= 38) or not (0 <= s <= p):
+        return None
+    if isinstance(val, int):
+        if val.bit_length() > 130:
+            return None
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        d = Decimal(str(val))
+    elif isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, str):
+        s_val = val.strip()
+        if not s_val or len(s_val) > 100:
+            return None
+        try:
+            d = Decimal(s_val)
+        except (InvalidOperation, ValueError):
+            return None
+    else:
+        s_val = str(val).strip()
+        if not s_val or len(s_val) > 100:
+            return None
+        try:
+            d = Decimal(s_val)
+        except (InvalidOperation, ValueError):
+            return None
+    if not d.is_finite():
+        return None
+    if d.is_zero():
+        return 0 if s == 0 else Decimal("0")
+    int_digits = p - s
+    adj = d.adjusted()
+    if adj >= int_digits:
+        return None
+    if s == 0:
+        if adj < 0 or adj > 40:
+            return None
+        dn = d.normalize()
+        if dn != dn.to_integral_value():
+            return None
+        iv = int(dn)
+        limit = 10**p - 1
+        return iv if (-limit <= iv <= limit) else None
+    if adj < -s:
+        return None
+    exp = d.as_tuple().exponent
+    if isinstance(exp, int) and exp >= -s:
+        return d
+    dn = d.normalize()
+    nexp = dn.as_tuple().exponent
+    return dn if (isinstance(nexp, int) and nexp >= -s) else None
 
 
 def _sf_decimal_to_int(val: Decimal) -> int | None:
@@ -207,38 +277,11 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
             return fval if math.isfinite(fval) else None
         except (TypeError, ValueError, OverflowError):
             return None
-    if norm_type == "NUMBER" or norm_type.startswith("NUMBER("):
-        if isinstance(val, bool):
-            return None
-        is_scale_zero = norm_type.endswith(",0)") or norm_type.endswith(", 0)")
-        if isinstance(val, int):
-            if is_scale_zero and not (_SF_INT_MIN <= val <= _SF_INT_MAX):
-                return None
-            return val
-        if isinstance(val, Decimal):
-            if not val.is_finite():
-                return None
-            if is_scale_zero:
-                return _sf_decimal_to_int(val)
-            return val
-        if isinstance(val, float):
-            if not math.isfinite(val):
-                return None
-            if is_scale_zero:
-                if not val.is_integer():
-                    return None
-                iv = int(val)
-                return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
-            return str(val)
-        try:
-            d = Decimal(str(val).strip())
-            if not d.is_finite():
-                return None
-            if is_scale_zero:
-                return _sf_decimal_to_int(d)
-            return d
-        except (InvalidOperation, ValueError):
-            return None
+    num_match = _SF_NUMBER_RE.match(norm_type)
+    if num_match is not None:
+        p = int(num_match.group(1)) if num_match.group(1) is not None else 38
+        s = int(num_match.group(2)) if num_match.group(2) is not None else 0
+        return _serialize_sf_number(val, p, s)
     if norm_type in {"BIGINT", "INT", "INTEGER"}:
         if isinstance(val, bool):
             return None
@@ -249,14 +292,10 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
             return None
         if isinstance(val, Decimal):
             return _sf_decimal_to_int(val)
+        if isinstance(val, str):
+            return _parse_strict_sf_int_str(val)
         try:
-            if isinstance(val, str):
-                s_val = val.strip()
-                if len(s_val) > 45:
-                    return None
-                iv = int(s_val)
-            else:
-                iv = int(val)
+            iv = int(val)
             return iv if (_SF_INT_MIN <= iv <= _SF_INT_MAX) else None
         except (TypeError, ValueError, OverflowError):
             return None
@@ -473,30 +512,11 @@ class SnowflakeDestination:
                 else:
                     ex_type = self._issue_columns[col_name]
                     if ex_type != sf_type and ex_type != "VARCHAR":
-                        narrow_num = False
-                        if ex_type.startswith("NUMBER(") and sf_type == "DOUBLE":
-                            try:
-                                prec_str = ex_type[len("NUMBER(") :].split(",", 1)[0].strip()
-                                narrow_num = int(prec_str) <= 15
-                            except ValueError:
-                                narrow_num = False
-                        if narrow_num:
-                            try:
-                                cur.execute(
-                                    f'ALTER TABLE {self._fq("ISSUES")} ALTER COLUMN "{col_name.upper()}" SET DATA TYPE DOUBLE'
-                                )
-                                self._issue_columns[col_name] = "DOUBLE"
-                            except Exception as exc:
-                                print(
-                                    f"[JiraPipe] WARNING: Could not widen Snowflake column '{col_name}' from {ex_type} to DOUBLE: {exc}",
-                                    file=sys.stderr,
-                                )
-                        else:
-                            print(
-                                f"[JiraPipe] WARNING: Snowflake column '{col_name}' is {ex_type} but incoming batch has {sf_type}; "
-                                "incompatible values may be stored as NULL or lose precision.",
-                                file=sys.stderr,
-                            )
+                        print(
+                            f"[JiraPipe] WARNING: Snowflake column '{col_name}' is {ex_type} but incoming batch has {sf_type}; "
+                            "incompatible values may be stored as NULL or lose precision.",
+                            file=sys.stderr,
+                        )
             self._safe_commit()
         except Exception:
             self._safe_rollback()
@@ -614,7 +634,7 @@ class SnowflakeDestination:
             return 0
         deduped_by_pk: dict[str, dict[str, Any]] = {}
         for r in rows:
-            pk_key = _pk_str(r.get(pk))
+            pk_key = _extract_pk_ci(r, pk)
             if not pk_key:
                 continue
             deduped_by_pk[pk_key] = r
@@ -678,14 +698,14 @@ class SnowflakeDestination:
                 else:
                     self._pending_customfield_types[fid] = "TEXT"
             if batch.issues:
-                valid_issues = [r for r in batch.issues if _pk_str(r.get("issue_id"))]
+                valid_issues = [r for r in batch.issues if _extract_pk_ci(r, "issue_id")]
                 if valid_issues:
                     self._pending_rows.setdefault("issues", []).extend(valid_issues)
                 counts["issues"] = len(valid_issues)
             for table_name, (pk, _) in SF_TABLE_SCHEMAS.items():
                 if table_name == "issues":
                     continue
-                rows = [r for r in getattr(batch, table_name, []) if _pk_str(r.get(pk))]
+                rows = [r for r in getattr(batch, table_name, []) if _extract_pk_ci(r, pk)]
                 if rows:
                     self._pending_rows.setdefault(table_name, []).extend(rows)
                     counts[table_name] = len(rows)

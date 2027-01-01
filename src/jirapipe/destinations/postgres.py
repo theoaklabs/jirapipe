@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timezone
@@ -15,6 +16,48 @@ from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
 from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _safe_json_dumps
 
 _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+_PG_BIGINT_MIN = -(1 << 63)
+_PG_BIGINT_MAX = (1 << 63) - 1
+_PG_MULTI_WORD_TYPES = (
+    "DOUBLE PRECISION",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMP WITHOUT TIME ZONE",
+    "CHARACTER VARYING",
+)
+
+
+def _base_type_from_col_def(col_def: str) -> str:
+    up = " ".join((col_def or "").strip().upper().split())
+    for mw in _PG_MULTI_WORD_TYPES:
+        if up == mw or up.startswith(mw + " "):
+            return mw
+    return up.split(" ", 1)[0] if up else "TEXT"
+
+
+def _reject_json_constant(const: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {const}")
+
+
+def _prepare_pg_json_value(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        raw_b = bytes(val)
+        try:
+            decoded = raw_b.decode("utf-8")
+            if "\x00" not in decoded:
+                parsed = json.loads(decoded, parse_constant=_reject_json_constant)
+                return _safe_json_dumps(parsed, separators=(",", ":"), sort_keys=True)
+        except (UnicodeDecodeError, ValueError):
+            pass
+        return _safe_json_dumps(_encode_bytes_for_text(raw_b))
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val, parse_constant=_reject_json_constant)
+            return _safe_json_dumps(parsed, separators=(",", ":"), sort_keys=True)
+        except ValueError:
+            return _safe_json_dumps(val)
+    if isinstance(val, Decimal):
+        return str(val) if val.is_finite() else "null"
+    return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
 
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
 _TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING"})
@@ -232,6 +275,28 @@ class PostgresDestination:
                         )
                     )
                 cur.execute(
+                    """
+                    SELECT column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = %s
+                      AND table_name = '_jirapipe_state'
+                      AND column_name IN ('last_run_issues', 'since_days')
+                    """,
+                    (self.schema,),
+                )
+                for row in cur.fetchall() or []:
+                    if not row or len(row) < 2:
+                        continue
+                    cname = str(row[0])
+                    ctype = str(row[1]).upper()
+                    if cname in {"last_run_issues", "since_days"} and ctype in {"SMALLINT", "INTEGER"}:
+                        cur.execute(
+                            sql.SQL("ALTER TABLE {}._jirapipe_state ALTER COLUMN {} TYPE BIGINT").format(
+                                sql.Identifier(self.schema),
+                                sql.Identifier(cname),
+                            )
+                        )
+                cur.execute(
                     sql.SQL(
                         "CREATE INDEX IF NOT EXISTS {} ON {}.issue_field_history (issue_id, field_id, changed_at)"
                     ).format(
@@ -337,8 +402,19 @@ class PostgresDestination:
         meta = metadata or {}
         tier = str(meta["tier"]) if meta.get("tier") is not None else None
         is_partial = bool(meta.get("is_partial", False))
+        if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
+            raise ValueError("synced_issues must be an integer.")
+        if not (_PG_BIGINT_MIN <= synced_issues <= _PG_BIGINT_MAX):
+            raise ValueError(f"synced_issues {synced_issues} is out of BIGINT range.")
         since_days_val = meta.get("since_days")
-        since_days = int(since_days_val) if isinstance(since_days_val, int) and not isinstance(since_days_val, bool) else None
+        if since_days_val is None:
+            since_days = None
+        elif isinstance(since_days_val, bool) or not isinstance(since_days_val, int):
+            raise ValueError("since_days metadata must be an integer.")
+        elif not (_PG_BIGINT_MIN <= since_days_val <= _PG_BIGINT_MAX):
+            raise ValueError(f"since_days {since_days_val} is out of BIGINT range.")
+        else:
+            since_days = since_days_val
         site_host = str(meta["site_host"]) if meta.get("site_host") is not None else None
         try:
             with self._conn.cursor() as cur:
@@ -521,9 +597,14 @@ class PostgresDestination:
                 if val is not None:
                     if isinstance(val, datetime):
                         aware = _normalize_utc(val)
-                        val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else (
-                            _safe_json_dumps(aware.isoformat()) if pg_type in {"JSON", "JSONB"} else aware
-                        )
+                        if pg_type == "DATE":
+                            val = aware.date()
+                        elif pg_type in _TEXT_PG_TYPES:
+                            val = aware.isoformat()
+                        elif pg_type in {"JSON", "JSONB"}:
+                            val = _safe_json_dumps(aware.isoformat())
+                        else:
+                            val = aware
                     elif isinstance(val, float) and not math.isfinite(val):
                         val = None
                     elif isinstance(val, Decimal) and not val.is_finite():
@@ -531,15 +612,7 @@ class PostgresDestination:
                     elif pg_type in _numeric_pg_types and isinstance(val, bool):
                         val = None
                     elif pg_type in {"JSON", "JSONB"}:
-                        if isinstance(val, str):
-                            import json as _json
-
-                            try:
-                                _json.loads(val)
-                            except ValueError:
-                                val = _safe_json_dumps(val)
-                        else:
-                            val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+                        val = _prepare_pg_json_value(val)
                     elif pg_type in _TEXT_PG_TYPES and isinstance(val, (dict, list)):
                         val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
                     elif pg_type in _TEXT_PG_TYPES and isinstance(val, (bytes, bytearray)):
@@ -564,6 +637,8 @@ class PostgresDestination:
 
             if batch.issues:
                 base_cols = [c for c, _ in BASE_ISSUE_COLUMNS]
+                base_col_types = {c: _base_type_from_col_def(t) for c, t in BASE_ISSUE_COLUMNS}
+                merged_issue_types = {**base_col_types, **existing_issue_cols}
                 # Include all existing customfield_* columns so cleared (None) fields update to NULL.
                 dyn_cols = sorted(
                     k for k in existing_issue_cols.keys() if CUSTOMFIELD_COL_RE.match(k)
@@ -574,7 +649,7 @@ class PostgresDestination:
                     "issue_id",
                     all_issue_cols,
                     batch.issues,
-                    col_types=existing_issue_cols,
+                    col_types=merged_issue_types,
                 )
 
             for table_name, (pk, col_defs) in TABLE_DEFINITIONS.items():
@@ -583,7 +658,14 @@ class PostgresDestination:
                 rows = getattr(batch, table_name, [])
                 if rows:
                     cols = [c for c, _ in col_defs]
-                    counts[table_name] = self._upsert_rows(table_name, pk, cols, rows)
+                    col_types = {c: _base_type_from_col_def(t) for c, t in col_defs}
+                    counts[table_name] = self._upsert_rows(
+                        table_name,
+                        pk,
+                        cols,
+                        rows,
+                        col_types=col_types,
+                    )
 
             self._conn.commit()
         except Exception:

@@ -8,8 +8,10 @@ JiraPipe is engineered as a **zero-egress Customer-VPC runner**. It runs inside 
    ```bash
    gh attestation verify oci://ghcr.io/theoaklabs/jirapipe:v1 --owner theoaklabs
    ```
+   For high-assurance CI runners, pin `ghcr.io/theoaklabs/jirapipe@sha256:<digest>` instead of the mutable `:v1` tag.
+   Prebuilt GHCR images target `linux/amd64`; ARM64 teams can self-build from the tagged source in under 60 seconds.
 2. **Audit Outbound Egress Live:**
-   Pass `--log-http-hosts` to any `audit` or `sync` run to print every Jira HTTP hostname contacted during execution.
+   Pass `--log-http-hosts` to any `audit`, `doctor`/`verify-auth`, or `sync` run to print every Jira HTTP hostname contacted during execution (destination SDK traffic goes strictly to your configured destination).
 3. **Offline License Verification:**
    `JP1.*` Ed25519 license keys are verified 100% locally with zero network requests.
 4. **Least-Privilege Jira Token:**

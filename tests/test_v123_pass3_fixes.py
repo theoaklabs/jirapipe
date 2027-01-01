@@ -425,9 +425,10 @@ def test_destinations_and_sql_parity(tmp_path: Path):
     assert bq_row["due_date"] == "2026-11-30"
     assert bq_row["count_i"] is None
 
-    # Snowflake serialization: UTC DATE, NUMBER string precision, bare NUMBER -> DOUBLE, PK 0 preserved
+    # Snowflake serialization: UTC DATE, bare NUMBER defaults to scale 0, NUMBER(10,2) keeps Decimal, PK 0 preserved
     assert _serialize_sf_val(tz_plus2, "DATE") == "2026-11-30"
-    assert _serialize_sf_val(1.25, "NUMBER") == "1.25"
+    assert _serialize_sf_val(1.25, "NUMBER") is None
+    assert _serialize_sf_val(1.25, "NUMBER(10,2)") == Decimal("1.25")
     sf = SnowflakeDestination.__new__(SnowflakeDestination)
     sf.database = "DB"
     sf.schema = "PUBLIC"

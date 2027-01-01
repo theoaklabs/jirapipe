@@ -27,7 +27,8 @@ from jirapipe.destinations.parquet import (
 from jirapipe.transform import SyncBatch, parse_jira_timestamp
 
 
-_S3_BUCKET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]\Z")
+_S3_BUCKET_RE = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
+_IPV4_BUCKET_RE = re.compile(r"\A(?:\d{1,3}\.){3}\d{1,3}\Z")
 
 
 def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
@@ -43,7 +44,13 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     if parsed.scheme != "s3" or not parsed.netloc:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
     bucket = parsed.netloc
-    if not _S3_BUCKET_RE.match(bucket) or ".." in bucket:
+    if (
+        not _S3_BUCKET_RE.match(bucket)
+        or ".." in bucket
+        or "-." in bucket
+        or ".-" in bucket
+        or _IPV4_BUCKET_RE.match(bucket)
+    ):
         raise ValueError(f"Invalid S3 bucket in URI '{s3_uri}'.")
     if parsed.query or parsed.fragment:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain query, or fragment.")
@@ -106,11 +113,13 @@ class S3ParquetDestination:
                     raise ValueError("S3 endpoint_url must not contain whitespace or control characters.")
                 if any(ch in ep for ch in ("\\", ";", "?", "#")):
                     raise ValueError("S3 endpoint_url must not contain backslash, semicolon, query, or fragment.")
-                if ":" in ep.split("/", 1)[0] and "://" not in ep:
+                if "://" not in ep:
                     # Reject malformed schemes like "https:example.com" while allowing bare "host:port"
-                    before_colon = ep.split(":", 1)[0]
-                    if before_colon.isalpha():
-                        raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
+                    authority = ep.split("/", 1)[0]
+                    if ":" in authority and not authority.startswith("["):
+                        _, after_colon = authority.split(":", 1)
+                        if not after_colon or not after_colon.isdigit():
+                            raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
                 parsed_ep = urlparse(ep if "://" in ep else f"https://{ep}")
                 if (
                     "@" in parsed_ep.netloc
@@ -119,6 +128,8 @@ class S3ParquetDestination:
                     or parsed_ep.password is not None
                 ):
                     raise ValueError("S3 endpoint_url must not contain embedded userinfo credentials.")
+                if parsed_ep.netloc.endswith(":"):
+                    raise ValueError(f"Invalid empty port in S3 endpoint_url '{endpoint_url}'.")
                 if parsed_ep.query or parsed_ep.fragment or parsed_ep.params:
                     raise ValueError("S3 endpoint_url must not contain query parameters, params, or fragments.")
                 scheme = parsed_ep.scheme.lower()
@@ -136,7 +147,10 @@ class S3ParquetDestination:
                 if parsed_ep.path:
                     pcand = parsed_ep.path
                     for _ in range(10):
-                        if "\\" in pcand or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in pcand):
+                        low_p = pcand.lower()
+                        if "%2f" in low_p or "%5c" in low_p or "\\" in pcand:
+                            raise ValueError(f"Invalid path separator in S3 endpoint_url '{endpoint_url}'.")
+                        if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in pcand):
                             raise ValueError(f"Invalid path in S3 endpoint_url '{endpoint_url}'.")
                         if any(seg in (".", "..") for seg in pcand.split("/")):
                             raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
@@ -147,6 +161,11 @@ class S3ParquetDestination:
                     else:
                         if unquote(pcand) != pcand:
                             raise ValueError(f"Excessively encoded path in S3 endpoint_url '{endpoint_url}'.")
+                    low_p = pcand.lower()
+                    if "%2f" in low_p or "%5c" in low_p or "\\" in pcand:
+                        raise ValueError(f"Invalid path separator in S3 endpoint_url '{endpoint_url}'.")
+                    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in pcand):
+                        raise ValueError(f"Invalid path in S3 endpoint_url '{endpoint_url}'.")
                     if any(seg in (".", "..") for seg in pcand.split("/")):
                         raise ValueError(f"Invalid traversal in S3 endpoint_url '{endpoint_url}'.")
                 if scheme == "http" and host_ep not in ("localhost", "127.0.0.1", "::1") and not host_ep.endswith(".localhost"):

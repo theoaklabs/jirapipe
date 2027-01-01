@@ -43,4 +43,5 @@ SELECT
 FROM status_events AS e
 LEFT JOIN issues AS i
     ON i.issue_id = e.issue_id
-ORDER BY COALESCE(i.issue_key, e.issue_key) ASC, e.entered_at ASC;
+-- BigQuery: ORDER BY COALESCE(i.issue_key, e.issue_key) IS NULL ASC, COALESCE(i.issue_key, e.issue_key) ASC, e.entered_at IS NULL ASC, e.entered_at ASC
+ORDER BY COALESCE(i.issue_key, e.issue_key) ASC NULLS LAST, e.entered_at ASC NULLS LAST;

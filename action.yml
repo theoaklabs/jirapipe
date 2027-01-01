@@ -168,7 +168,7 @@ inputs:
     required: false
     default: "true"
   image:
-    description: "Container image reference"
+    description: "Container image reference (pin by @sha256:... digest for high-assurance CI)"
     required: false
     default: "ghcr.io/theoaklabs/jirapipe:v1"
 
@@ -259,30 +259,42 @@ runs:
         [ -n "${JP_PII_SALT}" ] && export JIRAPIPE_PII_SALT="${JP_PII_SALT}"
 
         WORKSPACE="$(realpath "${GITHUB_WORKSPACE:-$PWD}")"
+        if [[ "${WORKSPACE}" == *:* ]]; then
+          gh_error "Workspace path must not contain ':' for Docker bind mounts"
+          exit 1
+        fi
         DOCKER_EXTRA_MOUNTS=()
         DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")
 
         # Canonicalize and rewrite host credential paths inside $WORKSPACE to /data/... or mount read-only.
         if [ "${JP_CMD}" = "sync" ] && [ "${JP_DEST}" = "bigquery" ] && [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+          if [ ! -f "${GOOGLE_APPLICATION_CREDENTIALS}" ] && [ -f "${WORKSPACE}/${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+            GOOGLE_APPLICATION_CREDENTIALS="${WORKSPACE}/${GOOGLE_APPLICATION_CREDENTIALS}"
+          fi
           if [ ! -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
             echo "::error::GOOGLE_APPLICATION_CREDENTIALS file not found on host" >&2
             exit 1
           fi
           CRED_ABS="$(realpath "${GOOGLE_APPLICATION_CREDENTIALS}")"
+          if [[ "${CRED_ABS}" == *:* ]]; then
+            gh_error "GOOGLE_APPLICATION_CREDENTIALS path must not contain ':'"
+            exit 1
+          fi
           RUNNER_TEMP_ABS=""
+          RUNNER_TEMP_LOGICAL=""
           if [ -n "${RUNNER_TEMP:-}" ] && [[ "${RUNNER_TEMP}" == /* ]] && [ -d "${RUNNER_TEMP}" ]; then
             RUNNER_TEMP_ABS="$(realpath "${RUNNER_TEMP}")"
             RUNNER_TEMP_LOGICAL="$(realpath -s "${RUNNER_TEMP}")"
           fi
           NEED_RUNNER_TEMP="false"
-          if [ -n "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_ABS}" != "/" ]; then
+          if [ -n "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_ABS}" != "/" ] && [ "${RUNNER_TEMP_ABS}" != "/tmp" ] && [ "${RUNNER_TEMP_ABS}" != "/var/tmp" ] && [[ "${RUNNER_TEMP_ABS}" != *:* ]]; then
             if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -Eq '"type"[[:space:]]*:[[:space:]]*"external_account"' "${CRED_ABS}" 2>/dev/null; then
               NEED_RUNNER_TEMP="true"
             fi
           fi
           if [ "${NEED_RUNNER_TEMP}" = "true" ]; then
             DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_ABS}:ro")
-            if [ "${RUNNER_TEMP_LOGICAL}" != "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_LOGICAL}" != "/" ]; then
+            if [ "${RUNNER_TEMP_LOGICAL}" != "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_LOGICAL}" != "/" ] && [ "${RUNNER_TEMP_LOGICAL}" != "/tmp" ] && [ "${RUNNER_TEMP_LOGICAL}" != "/var/tmp" ] && [[ "${RUNNER_TEMP_LOGICAL}" != *:* ]]; then
               DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_LOGICAL}:ro")
             fi
           fi
@@ -291,7 +303,7 @@ runs:
               export GOOGLE_APPLICATION_CREDENTIALS="/data/${CRED_ABS#"${WORKSPACE}/"}"
               ;;
             *)
-              if [ -n "${RUNNER_TEMP_ABS}" ] && [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]]; then
+              if [ -n "${RUNNER_TEMP_ABS}" ] && [ "${NEED_RUNNER_TEMP}" = "true" ] && [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]]; then
                 export GOOGLE_APPLICATION_CREDENTIALS="${CRED_ABS}"
               else
                 DOCKER_EXTRA_MOUNTS+=(-v "${CRED_ABS}:/run/secrets/gcp-creds.json:ro")
@@ -300,12 +312,42 @@ runs:
               ;;
           esac
         fi
+        if [ "${JP_CMD}" = "sync" ] && [ "${JP_DEST}" = "s3" ] && [ -n "${AWS_WEB_IDENTITY_TOKEN_FILE:-}" ]; then
+          if [ ! -f "${AWS_WEB_IDENTITY_TOKEN_FILE}" ] && [ -f "${WORKSPACE}/${AWS_WEB_IDENTITY_TOKEN_FILE}" ]; then
+            AWS_WEB_IDENTITY_TOKEN_FILE="${WORKSPACE}/${AWS_WEB_IDENTITY_TOKEN_FILE}"
+          fi
+          if [ ! -f "${AWS_WEB_IDENTITY_TOKEN_FILE}" ]; then
+            echo "::error::AWS_WEB_IDENTITY_TOKEN_FILE not found on host" >&2
+            exit 1
+          fi
+          OIDC_ABS="$(realpath "${AWS_WEB_IDENTITY_TOKEN_FILE}")"
+          if [[ "${OIDC_ABS}" == *:* ]]; then
+            gh_error "AWS_WEB_IDENTITY_TOKEN_FILE path must not contain ':'"
+            exit 1
+          fi
+          case "${OIDC_ABS}" in
+            "${WORKSPACE}/"*)
+              export AWS_WEB_IDENTITY_TOKEN_FILE="/data/${OIDC_ABS#"${WORKSPACE}/"}"
+              ;;
+            *)
+              DOCKER_EXTRA_MOUNTS+=(-v "${OIDC_ABS}:/run/secrets/aws-web-identity-token:ro")
+              export AWS_WEB_IDENTITY_TOKEN_FILE="/run/secrets/aws-web-identity-token"
+              ;;
+          esac
+        fi
         if [ "${JP_CMD}" = "sync" ] && [ "${JP_DEST}" = "snowflake" ] && [ -n "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" ]; then
+          if [ ! -f "${SNOWFLAKE_PRIVATE_KEY_PATH}" ] && [ -f "${WORKSPACE}/${SNOWFLAKE_PRIVATE_KEY_PATH}" ]; then
+            SNOWFLAKE_PRIVATE_KEY_PATH="${WORKSPACE}/${SNOWFLAKE_PRIVATE_KEY_PATH}"
+          fi
           if [ ! -f "${SNOWFLAKE_PRIVATE_KEY_PATH}" ]; then
             echo "::error::SNOWFLAKE_PRIVATE_KEY_PATH file not found on host" >&2
             exit 1
           fi
           KEY_ABS="$(realpath "${SNOWFLAKE_PRIVATE_KEY_PATH}")"
+          if [[ "${KEY_ABS}" == *:* ]]; then
+            gh_error "SNOWFLAKE_PRIVATE_KEY_PATH path must not contain ':'"
+            exit 1
+          fi
           case "${KEY_ABS}" in
             "${WORKSPACE}/"*)
               export SNOWFLAKE_PRIVATE_KEY_PATH="/data/${KEY_ABS#"${WORKSPACE}/"}"
@@ -376,7 +418,7 @@ runs:
               WORKSPACE_MOUNT="${WORKSPACE}:/data"
               ;;
             s3)
-              ENV_KEYS+=(JIRAPIPE_S3_URI S3_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN)
+              ENV_KEYS+=(JIRAPIPE_S3_URI S3_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_SESSION_NAME)
               ;;
             postgres)
               ENV_KEYS+=(POSTGRES_DSN PG_SCHEMA)

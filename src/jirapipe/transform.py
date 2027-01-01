@@ -28,6 +28,15 @@ _NESTED_PII_KEYS = frozenset({
     "approvers", "emails", "displaynames", "accountids", "usernames",
     "watchers", "users", "owners", "authors", "assignees", "reporters", "creators",
 })
+_GENERIC_USER_OBJECT_KEYS = frozenset({"name", "key"})
+_USER_INDICATOR_KEYS = frozenset({
+    "accountid", "emailaddress", "email", "displayname", "username",
+    "avatarurls", "accounttype", "active",
+})
+_USER_LIKE_DICT_KEYS = frozenset({
+    "accountid", "emailaddress", "email", "displayname", "username",
+    "owner", "author", "approver", "user", "assignee", "reporter", "creator",
+})
 _ACCOUNT_ID_QS_RE = re.compile(r"(accountId=)([^&\s]+)", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
@@ -52,7 +61,9 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return default
 
 
-def _sanitize_json_value(val: Any) -> Any:
+def _sanitize_json_value(val: Any, _depth: int = 0, _max_depth: int = 64) -> Any:
+    if _depth > _max_depth:
+        return None
     if val is None or isinstance(val, (bool, int)):
         return val
     if isinstance(val, float):
@@ -60,9 +71,12 @@ def _sanitize_json_value(val: Any) -> Any:
     if isinstance(val, str):
         return val.replace("\x00", "")
     if isinstance(val, dict):
-        return {str(k).replace("\x00", ""): _sanitize_json_value(v) for k, v in val.items()}
+        return {
+            str(k).replace("\x00", ""): _sanitize_json_value(v, _depth=_depth + 1, _max_depth=_max_depth)
+            for k, v in val.items()
+        }
     if isinstance(val, (list, tuple)):
-        return [_sanitize_json_value(item) for item in val]
+        return [_sanitize_json_value(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val]
     return str(val).replace("\x00", "")
 
 
@@ -84,50 +98,94 @@ def _redact_url_account_id(url: str, salt: str) -> str:
     )
 
 
-def _contains_adf_doc(val: Any) -> bool:
+def _contains_adf_doc(val: Any, _depth: int = 0, _max_depth: int = 64) -> bool:
+    if _depth > _max_depth:
+        return True
     if isinstance(val, dict):
         if val.get("type") == "doc" and "content" in val:
             return True
-        return any(_contains_adf_doc(v) for v in val.values())
+        return any(_contains_adf_doc(v, _depth=_depth + 1, _max_depth=_max_depth) for v in val.values())
     if isinstance(val, list):
-        return any(_contains_adf_doc(item) for item in val)
+        return any(_contains_adf_doc(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val)
     return False
 
 
-def _redact_nested_pii(val: Any, salt: str) -> Any:
+def _redact_nested_pii(val: Any, salt: str, _depth: int = 0, _max_depth: int = 64) -> Any:
     """Recursively hash user-identifying fields, URL accountId params, and ADF mentions inside nested structures."""
+    if _depth > _max_depth:
+        return "[redacted-depth-limit]"
     if isinstance(val, dict):
         is_mention = val.get("type") == "mention" and isinstance(val.get("attrs"), dict)
+        low_keys = {str(k).lower() for k in val.keys()}
+        dict_is_user_like = bool(
+            low_keys & (_USER_INDICATOR_KEYS | (_NESTED_PII_KEYS - _GENERIC_USER_OBJECT_KEYS))
+        )
         out: dict[str, Any] = {}
         for k, v in val.items():
             low_k = str(k).lower()
-            if low_k in _NESTED_PII_KEYS and isinstance(v, str) and v:
+            if is_mention and low_k == "attrs" and isinstance(v, dict):
+                out_attrs: dict[str, Any] = {}
+                for ak, av in v.items():
+                    ak_low = str(ak).lower()
+                    if ak_low in {"text", "id", "localid"} and isinstance(av, str) and av:
+                        out_attrs[ak] = _hash_pii(av.replace("\x00", ""), salt)
+                    elif ak_low in _NESTED_PII_KEYS and isinstance(av, str) and av:
+                        out_attrs[ak] = _hash_pii(av.replace("\x00", ""), salt)
+                    elif ak_low in _NESTED_PII_KEYS and isinstance(av, list):
+                        out_attrs[ak] = [
+                            _hash_pii(item.replace("\x00", ""), salt)
+                            if isinstance(item, str) and item
+                            else _redact_nested_pii(item, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                            for item in av
+                        ]
+                    elif ak_low == "self" and isinstance(av, str) and "accountid=" in av.lower():
+                        out_attrs[ak] = _redact_url_account_id(av.replace("\x00", ""), salt)
+                    elif ak_low == "avatarurls" and isinstance(av, dict):
+                        out_attrs[ak] = {
+                            uk: (
+                                _redact_url_account_id(uv.replace("\x00", ""), salt)
+                                if isinstance(uv, str)
+                                else _redact_nested_pii(uv, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                            )
+                            for uk, uv in av.items()
+                        }
+                    else:
+                        out_attrs[ak] = _redact_nested_pii(av, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                out[k] = out_attrs
+            elif (
+                low_k in _NESTED_PII_KEYS
+                and (low_k not in _GENERIC_USER_OBJECT_KEYS or dict_is_user_like)
+                and isinstance(v, str)
+                and v
+            ):
                 out[k] = _hash_pii(v.replace("\x00", ""), salt)
-            elif low_k in _NESTED_PII_KEYS and isinstance(v, list):
+            elif (
+                low_k in _NESTED_PII_KEYS
+                and (low_k not in _GENERIC_USER_OBJECT_KEYS or dict_is_user_like)
+                and isinstance(v, list)
+            ):
                 out[k] = [
                     _hash_pii(item.replace("\x00", ""), salt)
                     if isinstance(item, str) and item
-                    else _redact_nested_pii(item, salt)
+                    else _redact_nested_pii(item, salt, _depth=_depth + 1, _max_depth=_max_depth)
                     for item in v
                 ]
             elif low_k == "self" and isinstance(v, str) and "accountid=" in v.lower():
                 out[k] = _redact_url_account_id(v.replace("\x00", ""), salt)
             elif low_k == "avatarurls" and isinstance(v, dict):
                 out[k] = {
-                    ak: (_redact_url_account_id(av.replace("\x00", ""), salt) if isinstance(av, str) else _redact_nested_pii(av, salt))
+                    ak: (
+                        _redact_url_account_id(av.replace("\x00", ""), salt)
+                        if isinstance(av, str)
+                        else _redact_nested_pii(av, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                    )
                     for ak, av in v.items()
                 }
             else:
-                out[k] = _redact_nested_pii(v, salt)
-        if is_mention and isinstance(out.get("attrs"), dict):
-            attrs = dict(out["attrs"])
-            for ak in ("text", "id", "localId"):
-                if isinstance(attrs.get(ak), str) and attrs[ak] and not attrs[ak].startswith("pii_"):
-                    attrs[ak] = _hash_pii(attrs[ak].replace("\x00", ""), salt)
-            out["attrs"] = attrs
+                out[k] = _redact_nested_pii(v, salt, _depth=_depth + 1, _max_depth=_max_depth)
         return out
     if isinstance(val, list):
-        return [_redact_nested_pii(item, salt) for item in val]
+        return [_redact_nested_pii(item, salt, _depth=_depth + 1, _max_depth=_max_depth) for item in val]
     if isinstance(val, str) and "accountid=" in val.lower():
         return _redact_url_account_id(val.replace("\x00", ""), salt)
     return val
@@ -267,7 +325,10 @@ def extract_adf_text(
             elif ntype == "inlineCard":
                 card_url = attrs.get("url")
                 if card_url:
-                    parts.append(str(card_url).replace("\x00", ""))
+                    cleaned_url = str(card_url).replace("\x00", "")
+                    if pii_salt and "accountid=" in cleaned_url.lower():
+                        cleaned_url = _redact_url_account_id(cleaned_url, pii_salt)
+                    parts.append(cleaned_url)
             elif ntype == "status":
                 status_txt = attrs.get("text")
                 if status_txt:
@@ -356,10 +417,14 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
         cleaned = value.replace("\x00", "")
         if is_user_field and pii_salt and cleaned:
             return _hash_pii(cleaned, pii_salt)
+        if pii_salt and "accountid=" in cleaned.lower():
+            return _redact_url_account_id(cleaned, pii_salt)
         return cleaned
     if isinstance(value, dict):
         if value.get("type") == "doc" and "content" in value:
             return extract_adf_text(value, pii_salt=pii_salt)
+        low_keys = {str(k).lower() for k in value.keys()}
+        is_user_like = is_user_field or bool(low_keys & _USER_LIKE_DICT_KEYS)
         if (
             "value" in value
             and value["value"] is not None
@@ -368,16 +433,28 @@ def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_u
             and value["child"].get("value") is not None
             and not isinstance(value["child"]["value"], (dict, list))
         ):
-            return _strip_nul(f"{value['value']} - {value['child']['value']}")
-        low_keys = {str(k).lower() for k in value.keys()}
-        is_user_like = is_user_field or bool(
-            low_keys & {"accountid", "emailaddress", "email", "displayname", "username"}
-        )
+            child_obj = value["child"]
+            child_low_keys = {str(k).lower() for k in child_obj.keys()}
+            child_is_user_like = bool(child_low_keys & _USER_LIKE_DICT_KEYS)
+            parent_str = str(_strip_nul(str(value["value"])))
+            child_str = str(_strip_nul(str(child_obj["value"])))
+            if (is_user_like or child_is_user_like) and pii_salt:
+                p_out = str(_hash_pii(parent_str, pii_salt)) if parent_str else parent_str
+                c_out = str(_hash_pii(child_str, pii_salt)) if child_str else child_str
+                return f"{p_out} - {c_out}"
+            if pii_salt:
+                if "accountid=" in parent_str.lower():
+                    parent_str = _redact_url_account_id(parent_str, pii_salt)
+                if "accountid=" in child_str.lower():
+                    child_str = _redact_url_account_id(child_str, pii_salt)
+            return f"{parent_str} - {child_str}"
         for key in ("value", "name", "displayName", "key", "id"):
             if key in value and value[key] is not None and not isinstance(value[key], (dict, list)):
                 cleaned = _strip_nul(str(value[key]))
                 if is_user_like and pii_salt and cleaned:
                     return _hash_pii(str(cleaned), pii_salt)
+                if pii_salt and cleaned and "accountid=" in str(cleaned).lower():
+                    return _redact_url_account_id(str(cleaned), pii_salt)
                 return cleaned
         if is_user_like and pii_salt:
             for k, v in value.items():
@@ -967,22 +1044,33 @@ def transform_issue_batch(
 
         if include_jsm_slas:
             seen_sla_cycles: dict[str, dict[str, Any]] = {}
-            seen_unnamed_names: set[str] = set()
+            used_sla_ids: set[str] = set()
             for sla_idx, sla in enumerate(slas):
                 if not isinstance(sla, dict):
                     continue
                 raw_sla_id = sla.get("id")
                 if raw_sla_id is not None and str(raw_sla_id) != "":
                     sla_id = _strip_nul(str(raw_sla_id))
+                    used_sla_ids.add(sla_id)
                 elif sla.get("name"):
                     cand_name = _strip_nul(str(sla.get("name")))
-                    if cand_name in seen_unnamed_names:
-                        sla_id = f"{cand_name}#{sla_idx}"
-                    else:
-                        seen_unnamed_names.add(cand_name)
-                        sla_id = cand_name
+                    cand_id = f"name:{cand_name}"
+                    if cand_id in used_sla_ids:
+                        suffix = sla_idx
+                        while f"{cand_id}#{suffix}" in used_sla_ids:
+                            suffix += 1
+                        cand_id = f"{cand_id}#{suffix}"
+                    used_sla_ids.add(cand_id)
+                    sla_id = cand_id
                 else:
-                    sla_id = f"__sla_idx_{sla_idx}"
+                    cand_id = f"__sla_idx_{sla_idx}"
+                    if cand_id in used_sla_ids:
+                        suffix = sla_idx
+                        while f"__sla_idx_{suffix}" in used_sla_ids:
+                            suffix += 1
+                        cand_id = f"__sla_idx_{suffix}"
+                    used_sla_ids.add(cand_id)
+                    sla_id = cand_id
                 sla_name = _strip_nul(str(sla.get("name") or sla_id))
                 ongoing = sla.get("ongoingCycle")
                 raw_completed = sla.get("completedCycles")

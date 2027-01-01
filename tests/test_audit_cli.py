@@ -115,9 +115,9 @@ def test_audit_cli_large_paginated_users_and_over_500k_mar():
         mock.get("/rest/api/3/field").mock(return_value=httpx.Response(200, json=[]))
         mock.get("/rest/api/3/users/search").mock(
             side_effect=[
-                httpx.Response(200, json=[{"accountType": "atlassian", "active": True}] * 100),
-                httpx.Response(200, json=[{"accountType": "atlassian", "active": True}] * 100),
-                httpx.Response(200, json=[{"accountType": "atlassian", "active": True}] * 60),
+                httpx.Response(200, json=[{"accountId": f"u-{i}", "accountType": "atlassian", "active": True} for i in range(100)]),
+                httpx.Response(200, json=[{"accountId": f"u-{100 + i}", "accountType": "atlassian", "active": True} for i in range(100)]),
+                httpx.Response(200, json=[{"accountId": f"u-{200 + i}", "accountType": "atlassian", "active": True} for i in range(60)]),
             ]
         )
         mock.post("/rest/api/3/search/jql").mock(
@@ -166,9 +166,9 @@ def test_audit_cli_large_paginated_users_and_over_500k_mar():
         mock.get("/rest/api/3/field").mock(return_value=httpx.Response(200, json=[]))
         mock.get("/rest/api/3/users/search").mock(
             side_effect=[
-                httpx.Response(200, json=[{"accountType": "atlassian", "active": True}] * 100),
-                httpx.Response(200, json=[{"accountType": "atlassian", "active": True}] * 100),
-                httpx.Response(200, json=[{"accountType": "atlassian", "active": True}] * 60),
+                httpx.Response(200, json=[{"accountId": f"u-{i}", "accountType": "atlassian", "active": True} for i in range(100)]),
+                httpx.Response(200, json=[{"accountId": f"u-{100 + i}", "accountType": "atlassian", "active": True} for i in range(100)]),
+                httpx.Response(200, json=[{"accountId": f"u-{200 + i}", "accountType": "atlassian", "active": True} for i in range(60)]),
             ]
         )
         mock.post("/rest/api/3/search/jql").mock(

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import email.utils
+import importlib.util
 import ipaddress
 import json
 import math
+import os
 import random
 import re
 import socket
@@ -188,17 +190,122 @@ def _make_pinned_transport() -> httpx.HTTPTransport:
     return transport
 
 
+_VALID_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})
+
+
+def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
+    proxies: dict[str, str] = {}
+    for key, scheme in (
+        ("ALL_PROXY", "all"),
+        ("all_proxy", "all"),
+        ("HTTP_PROXY", "http"),
+        ("http_proxy", "http"),
+        ("HTTPS_PROXY", "https"),
+        ("https_proxy", "https"),
+    ):
+        raw = os.environ.get(key)
+        if not raw or not raw.strip():
+            continue
+        url = raw.strip()
+        if scheme not in proxies:
+            parsed = urlparse(url)
+            pscheme = parsed.scheme.lower()
+            if pscheme not in _VALID_PROXY_SCHEMES or not parsed.hostname:
+                raise ValueError(f"Invalid proxy URL configured in {key}.")
+            if pscheme.startswith("socks") and importlib.util.find_spec("socksio") is None:
+                raise ValueError(
+                    "SOCKS proxy configured but 'socksio' is not installed. "
+                    "Install socksio or use an http/https proxy."
+                )
+            proxies[scheme] = url
+    raw_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    no_proxy = [item.strip().lower() for item in raw_no_proxy.split(",") if item.strip()]
+    return proxies, no_proxy
+
+
+def _host_matches_no_proxy(host: str, port: int | None, no_proxy: list[str]) -> bool:
+    if not host or not no_proxy:
+        return False
+    low_host = host.rstrip(".").lower()
+    eff_port = port if port is not None else 443
+    for entry in no_proxy:
+        if entry == "*":
+            return True
+        pat = entry
+        pat_port: int | None = None
+        if pat.startswith("[") and "]:" in pat:
+            h_part, p_part = pat.rsplit(":", 1)
+            if p_part.isdigit():
+                pat = h_part[1:-1]
+                pat_port = int(p_part)
+        elif pat.count(":") == 1:
+            h_part, p_part = pat.rsplit(":", 1)
+            if p_part.isdigit():
+                pat = h_part
+                pat_port = int(p_part)
+        pat = pat.strip().rstrip(".").lower()
+        if not pat:
+            continue
+        if pat_port is not None and pat_port != eff_port:
+            continue
+        if pat.startswith("."):
+            suffix = pat[1:]
+            if suffix and (low_host == suffix or low_host.endswith(pat)):
+                return True
+        elif low_host == pat or low_host.endswith("." + pat):
+            return True
+    return False
+
+
+def _proxy_url_for_target(target_url: str) -> str | None:
+    proxies, no_proxy = _parse_env_proxies()
+    if not proxies:
+        return None
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if _host_matches_no_proxy(host, port, no_proxy):
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme == "https" and "https" in proxies:
+        return proxies["https"]
+    if scheme == "http" and "http" in proxies:
+        return proxies["http"]
+    return proxies.get("all")
+
+
 def _build_client_transport_kwargs(transport: httpx.BaseTransport | None) -> dict[str, Any]:
     if transport is not None:
         return {"transport": transport}
     pinned = _make_pinned_transport()
-    env_proxies = httpx._utils.get_environment_proxies()
-    if not env_proxies:
+    proxies, no_proxy = _parse_env_proxies()
+    if not proxies or "*" in no_proxy:
         return {"transport": pinned}
-    mounts = {
-        pat: (httpx.HTTPTransport(proxy=url) if url is not None else pinned)
-        for pat, url in env_proxies.items()
-    }
+    mounts: dict[str, httpx.BaseTransport] = {}
+    if "all" in proxies:
+        t_all = httpx.HTTPTransport(proxy=proxies["all"])
+        mounts["all://"] = t_all
+    if "http" in proxies:
+        mounts["http://"] = httpx.HTTPTransport(proxy=proxies["http"])
+    if "https" in proxies:
+        mounts["https://"] = httpx.HTTPTransport(proxy=proxies["https"])
+    for entry in no_proxy:
+        clean = entry.strip().lstrip(".").rstrip(".").lower()
+        if not clean:
+            continue
+        if clean.startswith("[") and "]:" in clean:
+            host_only = clean.rsplit(":", 1)[0]
+            mounts[f"all://{host_only}"] = pinned
+        elif clean.count(":") == 1 and clean.rsplit(":", 1)[1].isdigit():
+            h_part, p_part = clean.rsplit(":", 1)
+            mounts[f"all://{h_part}:{p_part}"] = pinned
+            mounts[f"all://*.{h_part}:{p_part}"] = pinned
+        else:
+            mounts[f"all://{clean}"] = pinned
+            mounts[f"all://*.{clean}"] = pinned
     return {"transport": pinned, "mounts": mounts}
 
 
@@ -215,6 +322,8 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError("Jira site_url must not contain embedded userinfo credentials.")
     if parsed.query or parsed.fragment or parsed.params:
         raise ValueError("Jira site_url must not contain query parameters or fragments.")
+    if parsed.path not in ("", "/"):
+        raise ValueError("Jira site_url must not include a URL path.")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -402,11 +511,12 @@ class JiraClient:
         scoped_token: bool = False,
         auth_mode: str = "basic",
     ) -> None:
-        self.site_url = _validate_site_url(site_url, resolve_dns=(transport is None))
+        self._transport = transport
+        uses_proxy = (transport is None) and bool(_proxy_url_for_target(site_url))
+        self.site_url = _validate_site_url(site_url, resolve_dns=(transport is None and not uses_proxy))
         self.max_retries = max_retries
         self._sleep = sleep_fn
         self._timeout = timeout
-        self._transport = transport
         self._hosts_lock = threading.Lock()
         self.contacted_hosts: set[str] = set()
         self._cloud_id_verified = False
@@ -461,6 +571,13 @@ class JiraClient:
             with self._hosts_lock:
                 self.contacted_hosts.add(host)
 
+    def _record_proxy_host(self, target_url: str | None) -> None:
+        if self._transport is not None or not target_url:
+            return
+        proxy_url = _proxy_url_for_target(target_url)
+        if proxy_url:
+            self._record_host(proxy_url)
+
     def _discover_cloud_id(
         self,
         site_url: str,
@@ -481,12 +598,14 @@ class JiraClient:
                 try:
                     resp = probe.get("/_edge/tenant_info")
                     self._record_host(str(resp.url))
+                    self._record_proxy_host(str(resp.url))
                 except (httpx.UnsupportedProtocol, httpx.InvalidURL, httpx.TooManyRedirects) as exc:
                     raise JiraApiError(
                         f"GET {site_url}/_edge/tenant_info failed ({type(exc).__name__}: {exc})"
                     ) from exc
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     self._record_host(site_url)
+                    self._record_proxy_host(site_url)
                     if attempt >= self.max_retries:
                         raise JiraApiError(
                             f"GET {site_url}/_edge/tenant_info failed after {self.max_retries + 1} attempts "
@@ -553,12 +672,14 @@ class JiraClient:
             try:
                 resp = self._client.request(method, safe_path, **kwargs)
                 self._record_host(str(resp.url))
+                self._record_proxy_host(str(resp.url))
             except (httpx.UnsupportedProtocol, httpx.InvalidURL, httpx.TooManyRedirects) as exc:
                 raise JiraApiError(
                     f"Jira API {method} {safe_path} failed ({type(exc).__name__}: {exc})"
                 ) from exc
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 self._record_host(self.api_base_url)
+                self._record_proxy_host(target_url)
                 if attempt >= self.max_retries:
                     raise JiraApiError(
                         f"Jira API {method} {safe_path} failed after {self.max_retries + 1} attempts "
@@ -727,6 +848,7 @@ class JiraClient:
         safe_ref = _validate_issue_ref(issue_key)
         all_histories: list[dict[str, Any]] = []
         seen_hist_ids: set[str] = set()
+        seen_hist_sigs: set[str] = set()
         start_at = 0
         max_results = 100
         for page_idx in range(_MAX_SUBPAGES):
@@ -753,7 +875,11 @@ class JiraClient:
                 break
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
-            page_ids = [str(v["id"]) for v in values if v.get("id") is not None]
+            page_ids = [
+                pid
+                for pid in (str(v["id"]).strip() if v.get("id") is not None else "" for v in values)
+                if pid
+            ]
             if page_ids:
                 if all(pid in seen_hist_ids for pid in page_ids):
                     print(
@@ -761,19 +887,25 @@ class JiraClient:
                         file=sys.stderr,
                     )
                     break
-                fresh_vals = [v for v in values if v.get("id") is None or str(v["id"]) not in seen_hist_ids]
-                seen_hist_ids.update(page_ids)
+                fresh_vals: list[dict[str, Any]] = []
+                for v in values:
+                    pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                    if pid:
+                        if pid in seen_hist_ids:
+                            continue
+                        seen_hist_ids.add(pid)
+                    fresh_vals.append(v)
                 all_histories.extend(fresh_vals)
             else:
                 if values:
-                    sig = "sig:" + json.dumps(values, sort_keys=True, default=str)
-                    if sig in seen_hist_ids:
+                    sig = json.dumps(values, sort_keys=True, default=str)
+                    if sig in seen_hist_sigs:
                         print(
                             f"[JiraPipe] WARNING: Repeated id-less changelog page detected for issue '{issue_key}'; stopping sub-pagination.",
                             file=sys.stderr,
                         )
                         break
-                    seen_hist_ids.add(sig)
+                    seen_hist_sigs.add(sig)
                 all_histories.extend(values)
             if "total" in data and data.get("total") is not None:
                 total = _parse_int(data.get("total"), expected_total or len(all_histories))
@@ -813,6 +945,7 @@ class JiraClient:
         safe_ref = _validate_issue_ref(issue_key)
         all_worklogs: list[dict[str, Any]] = []
         seen_wl_ids: set[str] = set()
+        seen_wl_sigs: set[str] = set()
         start_at = 0
         max_results = 100
         for page_idx in range(_MAX_SUBPAGES):
@@ -839,7 +972,11 @@ class JiraClient:
                 break
             raw_vals = data.get("worklogs")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
-            page_ids = [str(v["id"]) for v in values if v.get("id") is not None]
+            page_ids = [
+                pid
+                for pid in (str(v["id"]).strip() if v.get("id") is not None else "" for v in values)
+                if pid
+            ]
             if page_ids:
                 if all(pid in seen_wl_ids for pid in page_ids):
                     print(
@@ -847,19 +984,25 @@ class JiraClient:
                         file=sys.stderr,
                     )
                     break
-                fresh_vals = [v for v in values if v.get("id") is None or str(v["id"]) not in seen_wl_ids]
-                seen_wl_ids.update(page_ids)
+                fresh_vals: list[dict[str, Any]] = []
+                for v in values:
+                    pid = str(v["id"]).strip() if v.get("id") is not None else ""
+                    if pid:
+                        if pid in seen_wl_ids:
+                            continue
+                        seen_wl_ids.add(pid)
+                    fresh_vals.append(v)
                 all_worklogs.extend(fresh_vals)
             else:
                 if values:
-                    sig = "sig:" + json.dumps(values, sort_keys=True, default=str)
-                    if sig in seen_wl_ids:
+                    sig = json.dumps(values, sort_keys=True, default=str)
+                    if sig in seen_wl_sigs:
                         print(
                             f"[JiraPipe] WARNING: Repeated id-less worklog page detected for issue '{issue_key}'; stopping sub-pagination.",
                             file=sys.stderr,
                         )
                         break
-                    seen_wl_ids.add(sig)
+                    seen_wl_sigs.add(sig)
                 all_worklogs.extend(values)
             if "total" in data and data.get("total") is not None:
                 total = _parse_int(data.get("total"), expected_total or len(all_worklogs))
@@ -948,32 +1091,20 @@ class JiraClient:
             if resp.status_code == 401:
                 _raise_for_error(resp, "GET /rest/servicedeskapi/servicedesk")
             if resp.status_code == 404:
-                if keys:
-                    print(
-                        "[JiraPipe] WARNING: Returning partial JSM service desk list (HTTP 404).",
-                        file=sys.stderr,
-                    )
-                    return keys
-                return set()
+                if start == 0:
+                    return set()
+                print(
+                    "[JiraPipe] WARNING: JSM service desk page returned HTTP 404; falling back to per-issue SLA probes.",
+                    file=sys.stderr,
+                )
+                return None
             if resp.status_code == 403:
-                if keys:
-                    print(
-                        "[JiraPipe] WARNING: Returning partial JSM service desk list (HTTP 403).",
-                        file=sys.stderr,
-                    )
-                    return keys
                 print(
                     "[JiraPipe] WARNING: Cannot list JSM service desks (HTTP 403); falling back to per-issue SLA probes.",
                     file=sys.stderr,
                 )
                 return None
             if resp.status_code >= 400:
-                if keys:
-                    print(
-                        f"[JiraPipe] WARNING: Returning partial JSM service desk list (HTTP {resp.status_code}).",
-                        file=sys.stderr,
-                    )
-                    return keys
                 print(
                     f"[JiraPipe] WARNING: JSM service desk lookup returned HTTP {resp.status_code}; falling back to per-issue SLA probes.",
                     file=sys.stderr,
@@ -981,6 +1112,12 @@ class JiraClient:
                 return None
             data = _parse_json(resp, "GET /rest/servicedeskapi/servicedesk")
             if not isinstance(data, dict):
+                if start > 0:
+                    print(
+                        "[JiraPipe] WARNING: Non-object JSM service desk page; falling back to per-issue SLA probes.",
+                        file=sys.stderr,
+                    )
+                    return None
                 break
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
@@ -1032,6 +1169,7 @@ class JiraClient:
         """
         active_count = 0
         seen_account_ids: set[str] = set()
+        seen_page_sigs: set[str] = set()
         start_at = 0
         page_size = 100
         max_pages = 200
@@ -1053,16 +1191,26 @@ class JiraClient:
             if not isinstance(users, list) or not users:
                 break
             page_ids = [
-                str(u["accountId"])
-                for u in users
-                if isinstance(u, dict) and u.get("accountId")
+                aid
+                for aid in (
+                    str(u.get("accountId") or "").strip()
+                    for u in users
+                    if isinstance(u, dict)
+                )
+                if aid
             ]
-            if page_ids and all(aid in seen_account_ids for aid in page_ids):
-                break
+            if page_ids:
+                if all(aid in seen_account_ids for aid in page_ids):
+                    break
+            else:
+                sig = json.dumps(users, sort_keys=True, default=str)
+                if sig in seen_page_sigs:
+                    break
+                seen_page_sigs.add(sig)
             for u in users:
                 if not isinstance(u, dict):
                     continue
-                aid = str(u.get("accountId") or "")
+                aid = str(u.get("accountId") or "").strip()
                 if aid:
                     if aid in seen_account_ids:
                         continue
