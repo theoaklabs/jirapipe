@@ -64,7 +64,10 @@ def _extract_site_host(source_key: str) -> str:
     prefix = source_key.split("::", 1)[0].strip()
     if not prefix:
         return ""
-    parsed = urlparse(prefix if "://" in prefix else f"https://{prefix}")
+    try:
+        parsed = urlparse(prefix if "://" in prefix else f"https://{prefix}")
+    except ValueError:
+        return ""
     return (parsed.hostname or "").rstrip(".").lower()
 
 

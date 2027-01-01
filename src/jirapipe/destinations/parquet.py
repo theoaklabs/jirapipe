@@ -47,7 +47,7 @@ def _safe_partition_key(raw: Any) -> str:
     """Sanitize a Jira project key for safe filesystem / object-store partitioning."""
     if raw is None:
         return "UNKNOWN"
-    cleaned = _SAFE_PART_RE.sub("", str(raw).strip())
+    cleaned = _SAFE_PART_RE.sub("", _safe_str(raw).strip())
     if not cleaned:
         return "UNKNOWN"
     if len(cleaned) > 64:
@@ -66,7 +66,7 @@ _UTC_TZ_ALIASES = frozenset({"UTC", "+00:00", "ETC/UTC", "Z", "GMT", "ETC/GMT", 
 def _pk_str(val: Any) -> str:
     if val is None or isinstance(val, bool):
         return ""
-    s = _clean_json_str(val if isinstance(val, str) else str(val))
+    s = _clean_json_str(_safe_str(val))
     return "" if not s.strip() else s
 
 
@@ -482,12 +482,12 @@ class ParquetDestination:
 
     def get_state_metadata(self, source_key: str) -> dict[str, Any] | None:
         state = self._load_state()
-        entry = state.get(_clean_json_str(str(source_key)))
+        entry = state.get(_clean_json_str(_safe_str(source_key)))
         return dict(entry) if isinstance(entry, dict) else None
 
     def get_watermark(self, source_key: str) -> datetime | None:
         state = self._load_state()
-        entry = state.get(_clean_json_str(str(source_key)))
+        entry = state.get(_clean_json_str(_safe_str(source_key)))
         raw = entry.get("watermark_utc") if isinstance(entry, dict) else None
         return parse_jira_timestamp(raw)
 
@@ -499,7 +499,9 @@ class ParquetDestination:
         *,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        clean_sk = _clean_json_str(str(source_key))
+        if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
+            raise ValueError("synced_issues must be an integer.")
+        clean_sk = _clean_json_str(_safe_str(source_key))
         if not clean_sk.strip():
             raise ValueError("source_key must not be empty.")
         state = self._load_state()
@@ -509,9 +511,15 @@ class ParquetDestination:
             "last_run_issues": synced_issues,
         }
         if metadata:
+            since_days_val = metadata.get("since_days")
+            if since_days_val is not None and (
+                isinstance(since_days_val, bool) or not isinstance(since_days_val, int)
+            ):
+                raise ValueError("since_days metadata must be an integer.")
             for k, v in metadata.items():
-                if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[k] = _sanitize_json_value(v)
+                clean_k = _clean_json_str(_safe_str(k))
+                if clean_k and clean_k not in {"watermark_utc", "updated_at", "last_run_issues"}:
+                    entry[clean_k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))
 

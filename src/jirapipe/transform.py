@@ -45,9 +45,14 @@ _USER_CONTAINER_KEYS = frozenset({
 })
 
 
+def _has_account_id_param(s: str) -> bool:
+    low = s.lower()
+    return "accountid=" in low or "accountid%3d" in low
+
+
 def _has_user_self_url(d: dict[str, Any]) -> bool:
     for k, v in d.items():
-        if _clean_json_str(str(k)).lower() == "self" and isinstance(v, str) and "accountid=" in _clean_json_str(v).lower():
+        if _clean_json_str(_safe_str(k)).lower() == "self" and isinstance(v, str) and _has_account_id_param(_clean_json_str(v)):
             return True
     return False
 
@@ -60,17 +65,28 @@ def _clean_json_str(s: str) -> str:
         return s
     cleaned = s.replace("\x00", "")
     return _SURROGATE_RE.sub("\ufffd", cleaned)
-_ACCOUNT_ID_QS_RE = re.compile(r"(accountId=)([^&\s]+)", re.IGNORECASE)
+_ACCOUNT_ID_QS_RE = re.compile(r"(accountId(?:=|%3D))((?:(?!%26)[^&\s])+)", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
 _MAX_SAFE_STR_INT_BITS = 14280
 
 
-def _safe_str(val: Any) -> str:
+def _safe_str(val: Any, _depth: int = 0) -> str:
     if isinstance(val, str):
         return val
     if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > _MAX_SAFE_STR_INT_BITS:
         return f"<int:{val.bit_length()}bits>"
+    if _depth < 16:
+        if isinstance(val, tuple):
+            return "(" + ", ".join(_safe_str(x, _depth + 1) for x in val) + ("," if len(val) == 1 else "") + ")"
+        if isinstance(val, list):
+            return "[" + ", ".join(_safe_str(x, _depth + 1) for x in val) + "]"
+        if isinstance(val, dict):
+            return "{" + ", ".join(
+                f"{_safe_str(k, _depth + 1)}: {_safe_str(v, _depth + 1)}" for k, v in val.items()
+            ) + "}"
+    elif isinstance(val, (tuple, list, dict)):
+        return "<nested>"
     return str(val)
 
 
@@ -214,29 +230,34 @@ def _redact_nested_pii(
             if is_mention and low_k == "attrs" and isinstance(v, dict):
                 out_attrs: dict[str, Any] = {}
                 for ak, av in v.items():
-                    ak_low = _clean_json_str(str(ak)).lower()
+                    ak_clean = _clean_json_str(_safe_str(ak))
+                    ak_low = ak_clean.lower()
                     av_clean = _clean_json_str(av) if isinstance(av, str) else av
                     if ak_low in {"text", "id", "localid"} and isinstance(av_clean, str) and av_clean:
-                        out_attrs[ak] = _hash_pii(av_clean, salt)
+                        out_attrs[ak_clean] = _hash_pii(av_clean, salt)
                     elif ak_low in _NESTED_PII_KEYS and isinstance(av_clean, str) and av_clean:
-                        out_attrs[ak] = _hash_pii(av_clean, salt)
+                        out_attrs[ak_clean] = _hash_pii(av_clean, salt)
                     elif ak_low in _NESTED_PII_KEYS and isinstance(av, (list, tuple)):
-                        out_attrs[ak] = [
+                        out_attrs[ak_clean] = [
                             _hash_pii(_clean_json_str(item), salt)
                             if isinstance(item, str) and _clean_json_str(item)
-                            else _redact_nested_pii(
-                                item,
-                                salt,
-                                _depth=_depth + 1,
-                                _max_depth=_max_depth,
-                                _in_user_context=(ak_low in _USER_CONTAINER_KEYS),
+                            else (
+                                _hash_pii(_encode_bytes_for_json(bytes(item)), salt)
+                                if isinstance(item, (bytes, bytearray)) and item
+                                else _redact_nested_pii(
+                                    item,
+                                    salt,
+                                    _depth=_depth + 1,
+                                    _max_depth=_max_depth,
+                                    _in_user_context=(ak_low in _USER_CONTAINER_KEYS),
+                                )
                             )
                             for item in av
                         ]
-                    elif ak_low == "self" and isinstance(av_clean, str) and "accountid=" in av_clean.lower():
-                        out_attrs[ak] = _redact_url_account_id(av_clean, salt)
+                    elif ak_low == "self" and isinstance(av_clean, str) and _has_account_id_param(av_clean):
+                        out_attrs[ak_clean] = _redact_url_account_id(av_clean, salt)
                     elif ak_low == "avatarurls" and isinstance(av, dict):
-                        out_attrs[ak] = {
+                        out_attrs[ak_clean] = {
                             uk: (
                                 _redact_url_account_id(_clean_json_str(uv), salt)
                                 if isinstance(uv, str)
@@ -245,7 +266,7 @@ def _redact_nested_pii(
                             for uk, uv in av.items()
                         }
                     else:
-                        out_attrs[ak] = _redact_nested_pii(
+                        out_attrs[ak_clean] = _redact_nested_pii(
                             av,
                             salt,
                             _depth=_depth + 1,
@@ -268,16 +289,20 @@ def _redact_nested_pii(
                 out[k] = [
                     _hash_pii(_clean_json_str(item), salt)
                     if isinstance(item, str) and _clean_json_str(item)
-                    else _redact_nested_pii(
-                        item,
-                        salt,
-                        _depth=_depth + 1,
-                        _max_depth=_max_depth,
-                        _in_user_context=child_user_ctx,
+                    else (
+                        _hash_pii(_encode_bytes_for_json(bytes(item)), salt)
+                        if isinstance(item, (bytes, bytearray)) and item
+                        else _redact_nested_pii(
+                            item,
+                            salt,
+                            _depth=_depth + 1,
+                            _max_depth=_max_depth,
+                            _in_user_context=child_user_ctx,
+                        )
                     )
                     for item in v
                 ]
-            elif low_k == "self" and isinstance(v, str) and "accountid=" in _clean_json_str(v).lower():
+            elif low_k == "self" and isinstance(v, str) and _has_account_id_param(_clean_json_str(v)):
                 out[k] = _redact_url_account_id(_clean_json_str(v), salt)
             elif low_k == "avatarurls" and isinstance(v, dict):
                 out[k] = {
@@ -310,7 +335,7 @@ def _redact_nested_pii(
         ]
     if isinstance(val, str):
         clean_val = _clean_json_str(val)
-        if "accountid=" in clean_val.lower():
+        if _has_account_id_param(clean_val):
             return _redact_url_account_id(clean_val, salt)
         return clean_val
     return val
@@ -318,9 +343,10 @@ def _redact_nested_pii(
 
 def _require_pii_salt(hash_user_pii: bool, pii_salt: str | None) -> str | None:
     if hash_user_pii:
-        if not (pii_salt and pii_salt.strip()):
+        cleaned = _clean_json_str(pii_salt) if isinstance(pii_salt, str) else ""
+        if not cleaned.strip():
             raise ValueError("--hash-user-pii requires a non-empty pii_salt.")
-        return pii_salt
+        return cleaned
     return None
 
 
@@ -428,12 +454,12 @@ def extract_adf_text(
         return None
     if isinstance(node, str):
         cleaned = _clean_json_str(node)
-        if pii_salt and "accountid=" in cleaned.lower():
+        if pii_salt and _has_account_id_param(cleaned):
             return _redact_url_account_id(cleaned, pii_salt)
         return cleaned
     if not isinstance(node, (dict, list, tuple)):
         cleaned_fb = _clean_json_str(str(node))
-        if pii_salt and "accountid=" in cleaned_fb.lower():
+        if pii_salt and _has_account_id_param(cleaned_fb):
             return _redact_url_account_id(cleaned_fb, pii_salt)
         return cleaned_fb
 
@@ -450,7 +476,7 @@ def extract_adf_text(
             raw_text = _dict_get_clean(cur, "text")
             if ntype == "text" and raw_text is not None:
                 cleaned_txt = _clean_json_str(str(raw_text))
-                if pii_salt and "accountid=" in cleaned_txt.lower():
+                if pii_salt and _has_account_id_param(cleaned_txt):
                     cleaned_txt = _redact_url_account_id(cleaned_txt, pii_salt)
                 parts.append(cleaned_txt)
             elif ntype == "hardBreak":
@@ -464,7 +490,7 @@ def extract_adf_text(
                 card_url = _dict_get_clean(attrs, "url")
                 if card_url:
                     cleaned_url = _clean_json_str(str(card_url))
-                    if pii_salt and "accountid=" in cleaned_url.lower():
+                    if pii_salt and _has_account_id_param(cleaned_url):
                         cleaned_url = _redact_url_account_id(cleaned_url, pii_salt)
                     parts.append(cleaned_url)
             elif ntype == "status":
@@ -496,7 +522,7 @@ def extract_adf_text(
 
     walk(node, 0)
     text = _clean_json_str("".join(parts)).strip()
-    if pii_salt and "accountid=" in text.lower():
+    if pii_salt and _has_account_id_param(text):
         text = _redact_url_account_id(text, pii_salt)
     return text or None
 
@@ -569,13 +595,13 @@ def _normalize_customfield_raw(
         cleaned = _clean_json_str(value)
         if is_user_field and pii_salt and cleaned:
             return _hash_pii(cleaned, pii_salt)
-        if pii_salt and "accountid=" in cleaned.lower():
+        if pii_salt and _has_account_id_param(cleaned):
             return _redact_url_account_id(cleaned, pii_salt)
         return cleaned
     if isinstance(value, dict):
         if _is_adf_doc_dict(value):
             return extract_adf_text(value, _max_depth=_max_depth, pii_salt=pii_salt)
-        low_keys = {_clean_json_str(str(k)).lower() for k in value.keys()}
+        low_keys = {_clean_json_str(_safe_str(k)).lower() for k in value.keys()}
         is_user_like = (
             is_user_field
             or bool(low_keys & _USER_LIKE_DICT_KEYS)
@@ -590,34 +616,34 @@ def _normalize_customfield_raw(
             and not isinstance(value["child"]["value"], (dict, list, tuple))
         ):
             child_obj = value["child"]
-            child_low_keys = {_clean_json_str(str(k)).lower() for k in child_obj.keys()}
+            child_low_keys = {_clean_json_str(_safe_str(k)).lower() for k in child_obj.keys()}
             child_is_user_like = (
                 bool(child_low_keys & _USER_LIKE_DICT_KEYS)
                 or _has_user_self_url(child_obj)
             )
-            parent_str = str(_strip_nul(str(value["value"])))
-            child_str = str(_strip_nul(str(child_obj["value"])))
+            parent_str = str(_strip_nul(_safe_str(value["value"])))
+            child_str = str(_strip_nul(_safe_str(child_obj["value"])))
             if (is_user_like or child_is_user_like) and pii_salt:
                 p_out = str(_hash_pii(parent_str, pii_salt)) if parent_str else parent_str
                 c_out = str(_hash_pii(child_str, pii_salt)) if child_str else child_str
                 return f"{p_out} - {c_out}"
             if pii_salt:
-                if "accountid=" in parent_str.lower():
+                if _has_account_id_param(parent_str):
                     parent_str = _redact_url_account_id(parent_str, pii_salt)
-                if "accountid=" in child_str.lower():
+                if _has_account_id_param(child_str):
                     child_str = _redact_url_account_id(child_str, pii_salt)
             return f"{parent_str} - {child_str}"
         for key in ("value", "name", "displayName", "key", "id"):
             if key in value and value[key] is not None and not isinstance(value[key], (dict, list, tuple)):
-                cleaned = _strip_nul(str(value[key]))
+                cleaned = _strip_nul(_safe_str(value[key]))
                 if is_user_like and pii_salt and cleaned:
-                    return _hash_pii(str(cleaned), pii_salt)
-                if pii_salt and cleaned and "accountid=" in str(cleaned).lower():
-                    return _redact_url_account_id(str(cleaned), pii_salt)
+                    return _hash_pii(_safe_str(cleaned), pii_salt)
+                if pii_salt and cleaned and _has_account_id_param(_safe_str(cleaned)):
+                    return _redact_url_account_id(_safe_str(cleaned), pii_salt)
                 return cleaned
         if is_user_like and pii_salt:
             for k, v in value.items():
-                if _clean_json_str(str(k)).lower() == "accountid" and isinstance(v, str) and _clean_json_str(v):
+                if _clean_json_str(_safe_str(k)).lower() == "accountid" and isinstance(v, str) and _clean_json_str(v):
                     return _hash_pii(_clean_json_str(v), pii_salt)
         return (
             _redact_nested_pii(value, pii_salt, _depth=_depth + 1, _max_depth=_max_depth)
@@ -830,14 +856,14 @@ def reconstruct_field_history(
                     to_val = _hash_pii(to_val, active_salt)
                 if to_str is not None:
                     to_str = _hash_pii(to_str, active_salt)
-            elif active_salt and not exclude_free_text:
-                if isinstance(from_val, str) and "accountid=" in from_val.lower():
+            elif active_salt:
+                if isinstance(from_val, str) and _has_account_id_param(from_val):
                     from_val = _redact_url_account_id(from_val, active_salt)
-                if isinstance(from_str, str) and "accountid=" in from_str.lower():
+                if isinstance(from_str, str) and _has_account_id_param(from_str):
                     from_str = _redact_url_account_id(from_str, active_salt)
-                if isinstance(to_val, str) and "accountid=" in to_val.lower():
+                if isinstance(to_val, str) and _has_account_id_param(to_val):
                     to_val = _redact_url_account_id(to_val, active_salt)
-                if isinstance(to_str, str) and "accountid=" in to_str.lower():
+                if isinstance(to_str, str) and _has_account_id_param(to_str):
                     to_str = _redact_url_account_id(to_str, active_salt)
 
             events.append(
@@ -889,10 +915,10 @@ def reconstruct_field_history(
                 to_val_out = _hash_pii(to_val_out, active_salt)
             if to_str_out is not None:
                 to_str_out = _hash_pii(to_str_out, active_salt)
-        elif active_salt and not exclude_free_text:
-            if isinstance(to_val_out, str) and "accountid=" in to_val_out.lower():
+        elif active_salt:
+            if isinstance(to_val_out, str) and _has_account_id_param(to_val_out):
                 to_val_out = _redact_url_account_id(to_val_out, active_salt)
-            if isinstance(to_str_out, str) and "accountid=" in to_str_out.lower():
+            if isinstance(to_str_out, str) and _has_account_id_param(to_str_out):
                 to_str_out = _redact_url_account_id(to_str_out, active_salt)
         synthesized.append(
             {
@@ -1098,21 +1124,21 @@ def transform_issue_batch(
                     if isinstance(norm_val, int) and not isinstance(norm_val, bool):
                         if abs(norm_val) > _MAX_SAFE_INT_FOR_FLOAT64:
                             sql_type = "TEXT"
-                            dynamic_cols[fid] = str(norm_val)
+                            dynamic_cols[fid] = _safe_str(norm_val)
                         else:
                             dynamic_cols[fid] = float(norm_val)
                     elif isinstance(norm_val, float) and math.isfinite(norm_val):
                         dynamic_cols[fid] = norm_val
                     else:
                         sql_type = "TEXT"
-                        dynamic_cols[fid] = str(norm_val)
+                        dynamic_cols[fid] = _safe_str(norm_val)
                 elif sql_type == "TIMESTAMPTZ":
                     parsed_dt = parse_jira_timestamp(norm_val) if isinstance(norm_val, str) else None
                     if parsed_dt is not None:
                         dynamic_cols[fid] = parsed_dt
                     else:
                         sql_type = "TEXT"
-                        dynamic_cols[fid] = str(norm_val)
+                        dynamic_cols[fid] = _safe_str(norm_val)
                 elif sql_type == "DATE":
                     valid_date = False
                     if isinstance(norm_val, str):
@@ -1127,17 +1153,17 @@ def transform_issue_batch(
                         dynamic_cols[fid] = norm_val.strip()
                     else:
                         sql_type = "TEXT"
-                        dynamic_cols[fid] = str(norm_val)
+                        dynamic_cols[fid] = _safe_str(norm_val)
                 else:
                     sql_type = "TEXT"
-                    dynamic_cols[fid] = str(norm_val) if not isinstance(norm_val, str) else norm_val
+                    dynamic_cols[fid] = _safe_str(norm_val)
                 prev_type = batch.customfield_types.get(fid)
                 if prev_type is None or prev_type == sql_type:
                     batch.customfield_types[fid] = sql_type
                 else:
                     batch.customfield_types[fid] = "TEXT"
                     val = dynamic_cols[fid]
-                    dynamic_cols[fid] = val.isoformat() if isinstance(val, datetime) else str(val)
+                    dynamic_cols[fid] = val.isoformat() if isinstance(val, datetime) else _safe_str(val)
 
         assignee_id = _strip_nul(assignee.get("accountId"))
         assignee_name = _strip_nul(assignee.get("displayName"))
@@ -1180,7 +1206,7 @@ def transform_issue_batch(
                 if exclude_free_text
                 else (
                     _redact_url_account_id(s_clean, active_salt)
-                    if active_salt and isinstance((s_clean := _strip_nul(fields.get("summary"))), str) and "accountid=" in s_clean.lower()
+                    if active_salt and isinstance((s_clean := _strip_nul(fields.get("summary"))), str) and _has_account_id_param(s_clean)
                     else _strip_nul(fields.get("summary"))
                 )
             ),
@@ -1196,7 +1222,18 @@ def transform_issue_batch(
             "parent_key": _strip_nul(parent.get("key")),
             "sprint_id": active_sprint_id,
             "due_date": due_date_out,
-            "labels_json": _safe_json_dumps(fields.get("labels") or []),
+            "labels_json": _safe_json_dumps(
+                [
+                    (
+                        _redact_url_account_id(_clean_json_str(lbl), active_salt)
+                        if active_salt and isinstance(lbl, str) and _has_account_id_param(_clean_json_str(lbl))
+                        else lbl
+                    )
+                    for lbl in (fields.get("labels") or [])
+                ]
+                if isinstance(fields.get("labels"), (list, tuple))
+                else (fields.get("labels") or [])
+            ),
             "custom_fields_json": _safe_json_dumps(custom_map, separators=(",", ":"), sort_keys=True),
             "created_at": created_at,
             "updated_at": updated_at,

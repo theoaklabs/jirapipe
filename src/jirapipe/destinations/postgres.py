@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -19,9 +19,12 @@ from jirapipe.transform import (
     _clean_json_str,
     _safe_json_dumps,
     _safe_str,
+    parse_jira_timestamp,
 )
 
 _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+_PG_STRICT_INT_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
+_PG_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
 _PG_BIGINT_MIN = -(1 << 63)
 _PG_BIGINT_MAX = (1 << 63) - 1
 _PG_MULTI_WORD_TYPES = (
@@ -469,7 +472,7 @@ class PostgresDestination:
     ) -> None:
         now = datetime.now(timezone.utc)
         meta = metadata or {}
-        clean_source_key = _clean_json_str(str(source_key))
+        clean_source_key = _clean_json_str(_safe_str(source_key))
         if not clean_source_key.strip():
             raise ValueError("source_key must not be empty.")
         raw_tier = meta.get("tier")
@@ -478,7 +481,7 @@ class PostgresDestination:
         elif isinstance(raw_tier, (bytes, bytearray)):
             tier = _clean_json_str(_encode_bytes_for_text(bytes(raw_tier)))
         else:
-            tier = _clean_json_str(str(raw_tier))
+            tier = _clean_json_str(_safe_str(raw_tier))
         is_partial = bool(meta.get("is_partial", False))
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
@@ -499,7 +502,7 @@ class PostgresDestination:
         elif isinstance(raw_site_host, (bytes, bytearray)):
             site_host = _clean_json_str(_encode_bytes_for_text(bytes(raw_site_host)))
         else:
-            site_host = _clean_json_str(str(raw_site_host))
+            site_host = _clean_json_str(_safe_str(raw_site_host))
         try:
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -808,6 +811,69 @@ class PostgresDestination:
                         and not (_PG_BIGINT_MIN <= val <= _PG_BIGINT_MAX)
                     ):
                         val = None
+                    elif pg_type in {"SMALLINT", "INTEGER", "BIGINT"} and isinstance(val, str):
+                        _bounds = {
+                            "SMALLINT": (-32768, 32767),
+                            "INTEGER": (-2147483648, 2147483647),
+                            "BIGINT": (_PG_BIGINT_MIN, _PG_BIGINT_MAX),
+                        }[pg_type]
+                        m_int = _PG_STRICT_INT_RE.match(val.strip())
+                        if m_int:
+                            sign, digits = m_int.group(1), m_int.group(2).lstrip("0") or "0"
+                            if len(digits) <= 45:
+                                ival = int(sign + digits)
+                                val = ival if (_bounds[0] <= ival <= _bounds[1]) else None
+                            else:
+                                val = None
+                        else:
+                            val = None
+                    elif pg_type in {"REAL", "DOUBLE PRECISION"} and isinstance(val, str):
+                        s_val = val.strip()
+                        if not s_val or "_" in s_val:
+                            val = None
+                        else:
+                            try:
+                                fval = float(s_val)
+                                val = fval if math.isfinite(fval) else None
+                            except (ValueError, OverflowError):
+                                val = None
+                    elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, Decimal):
+                        val = val if _is_valid_pg_json_decimal(val) else None
+                    elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, str):
+                        s_val = val.strip()
+                        if not s_val or "_" in s_val or not s_val.isascii():
+                            val = None
+                        else:
+                            try:
+                                dval = Decimal(s_val)
+                                val = dval if _is_valid_pg_json_decimal(dval) else None
+                            except (InvalidOperation, ValueError):
+                                val = None
+                    elif pg_type == "BOOLEAN" and isinstance(val, str):
+                        low = val.strip().lower()
+                        if low in {"true", "1", "yes"}:
+                            val = True
+                        elif low in {"false", "0", "no"}:
+                            val = False
+                        else:
+                            val = None
+                    elif pg_type == "BOOLEAN" and isinstance(val, int) and not isinstance(val, bool):
+                        val = bool(val) if val in (0, 1) else None
+                    elif pg_type == "DATE" and isinstance(val, str):
+                        cand = val.strip()
+                        if _PG_STRICT_DATE_RE.match(cand):
+                            try:
+                                date.fromisoformat(cand)
+                                val = cand
+                            except ValueError:
+                                val = None
+                        else:
+                            val = None
+                    elif (
+                        pg_type in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ", "TIMESTAMP WITHOUT TIME ZONE"}
+                        and isinstance(val, str)
+                    ):
+                        val = parse_jira_timestamp(val)
                     elif isinstance(val, str):
                         val = _clean_json_str(val)
                 tup.append(val)

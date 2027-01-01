@@ -84,7 +84,7 @@ def run_audit(
     raw_fields = client.get_fields()
     fields_meta = [f for f in raw_fields if isinstance(f, dict)]
     custom_fields_count = sum(
-        1 for f in fields_meta if str(f.get("id") or "").startswith("customfield_")
+        1 for f in fields_meta if _clean_json_str(str(f.get("id") or "")).startswith("customfield_")
     )
     active_users = client.get_active_user_count_estimate()
     if proj_list:

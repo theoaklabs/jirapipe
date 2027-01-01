@@ -343,7 +343,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
             return _normalize_utc(val).date().isoformat()
         if isinstance(val, date):
             return val.isoformat()
-        cand = str(val).strip()
+        cand = _safe_str(val).strip()
         if _STRICT_DATE_RE.match(cand):
             try:
                 date.fromisoformat(cand)
@@ -354,7 +354,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if norm_type.startswith("TIMESTAMP"):
         if isinstance(val, datetime):
             return _normalize_utc(val).isoformat()
-        parsed_ts = parse_jira_timestamp(str(val))
+        parsed_ts = parse_jira_timestamp(_safe_str(val))
         return parsed_ts.isoformat() if parsed_ts is not None else None
     if isinstance(val, datetime):
         return _normalize_utc(val).isoformat()
@@ -508,7 +508,7 @@ class SnowflakeDestination:
             for row in cur.fetchall() or []:
                 col_name = str(row[0]).lower()
                 dtype = str(row[1]).upper()
-                if dtype == "NUMBER":
+                if dtype in {"NUMBER", "NUMERIC", "DECIMAL", "FIXED"}:
                     if len(row) >= 4 and row[2] is not None and row[3] is not None:
                         dtype = f"NUMBER({int(row[2])},{int(row[3])})"
                     else:
@@ -638,7 +638,7 @@ class SnowflakeDestination:
             raise ValueError(f"since_days {since_days_val} is out of NUMBER(38,0) range.")
         else:
             since_days = since_days_val
-        clean_sk = _clean_json_str(str(source_key))
+        clean_sk = _clean_json_str(_safe_str(source_key))
         if not clean_sk.strip():
             raise ValueError("source_key must not be empty.")
         raw_tier = meta.get("tier")
@@ -647,14 +647,14 @@ class SnowflakeDestination:
         elif isinstance(raw_tier, (bytes, bytearray)):
             tier_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_tier)))
         else:
-            tier_out = _clean_json_str(str(raw_tier))
+            tier_out = _clean_json_str(_safe_str(raw_tier))
         raw_site = meta.get("site_host")
         if raw_site is None:
             site_out = None
         elif isinstance(raw_site, (bytes, bytearray)):
             site_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_site)))
         else:
-            site_out = _clean_json_str(str(raw_site))
+            site_out = _clean_json_str(_safe_str(raw_site))
         row = {
             "source_key": clean_sk,
             "watermark_utc": wm_iso,

@@ -244,7 +244,10 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
         if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in url):
             raise ValueError(f"Invalid proxy URL configured in {key}: contains whitespace or control characters.")
         if scheme not in proxies:
-            parsed = urlparse(url)
+            try:
+                parsed = urlparse(url)
+            except ValueError as exc:
+                raise ValueError(f"Invalid proxy URL configured in {key}.") from exc
             pscheme = parsed.scheme.lower()
             if pscheme not in _VALID_PROXY_SCHEMES or not parsed.hostname:
                 raise ValueError(f"Invalid proxy URL configured in {key}.")
@@ -617,7 +620,7 @@ def _validate_api_path(path: str) -> str:
         or "@" in path
         or "#" in path
         or "\\" in path
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+        or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in path)
     ):
         raise JiraApiError(f"Refusing unsafe API path: {path!r}")
     path_only = path.split("?", 1)[0]

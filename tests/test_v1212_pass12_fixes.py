@@ -49,10 +49,10 @@ from jirapipe.transform import (
 
 
 def test_version_is_1_2_12() -> None:
-    assert __version__ == "1.2.12"
+    assert tuple(int(p) for p in __version__.split(".")) >= (1, 2, 12)
     repo_root = Path(__file__).resolve().parent.parent
     pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.2.12"' in pyproject
+    assert f'version = "{__version__}"' in pyproject
 
 
 def test_cli_h1_digest_linear_scaling() -> None:

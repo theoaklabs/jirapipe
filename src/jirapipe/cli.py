@@ -26,7 +26,7 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
 _PARAM_AUTH_HEADER_RE = re.compile(
-    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*)"""
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|\\+["'])"""
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
@@ -65,6 +65,49 @@ def _find_yaml_inline_comment(val: str) -> int:
             return start
         idx = val.find("#", idx + 1)
     return -1
+
+
+def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int) -> bool:
+    """Return True when \\' at bs_idx closes a YAML 1.2 single-quoted scalar rather than escaping '."""
+    nxt = bs_idx + 2
+    if nxt >= end or s[nxt] in "\r\n":
+        return True
+    sp = nxt
+    sp_limit = min(end, nxt + 4)
+    while sp < sp_limit and s[sp] in " \t":
+        sp += 1
+    if sp >= end or s[sp] in "\r\n":
+        return True
+    ch = s[sp]
+    if ch in "}]":
+        return (sp + 1 >= end) or (s[sp + 1] in ",}]\r\n \t")
+    if ch == ",":
+        k = sp + 1
+        lim = min(end, k + 64)
+        while k < lim and s[k] in " \t":
+            k += 1
+        if k >= end or s[k] in "}]\r\n":
+            return True
+        if s[k] in ('"', "'"):
+            q = s[k]
+            k += 1
+            while k < lim and s[k] != q and s[k] not in "\r\n":
+                k += 1
+            if k < lim and s[k] == q:
+                k += 1
+                while k < lim and s[k] in " \t":
+                    k += 1
+                return k < lim and s[k] == ":"
+            return False
+        key_start = k
+        while k < lim and (s[k].isalnum() or s[k] in "_.-"):
+            k += 1
+        if k > key_start:
+            while k < lim and s[k] in " \t":
+                k += 1
+            return k < lim and s[k] == ":"
+        return False
+    return False
 
 
 def _redact_yaml_flow_passwords(text: str) -> str:
@@ -126,8 +169,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                     text[i] == "\\"
                     and i + 1 < n
                     and text[i + 1] == "'"
-                    and i + 2 < n
-                    and text[i + 2] not in ",}]\r\n \t"
+                    and not _is_yaml_sq_bs_close(text, i, n)
                 ):
                     i += 2
                 elif text[i] == "'":
@@ -163,8 +205,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                             text[i] == "\\"
                             and i + 1 < n
                             and text[i + 1] == "'"
-                            and i + 2 < n
-                            and text[i + 2] not in ",}]\r\n \t"
+                            and not _is_yaml_sq_bs_close(text, i, n)
                         ):
                             i += 2
                         elif text[i] == "'":
@@ -191,9 +232,9 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                 out.append("***")
             pos = i
     return "".join(out)
-_YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
-_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:!!?[^\s,}\]]+|&[^\s,}\]]+)(?:[ \t]+|$))+")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!\S+|&\S+)(?:\s+|$))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]]+|&[^\s,}\]]+)(?:[ \t]+|$))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -239,6 +280,14 @@ def _redact_param_auth_headers(text: str) -> str:
             while i < n:
                 c = text[i]
                 if c in "\r\n":
+                    nl_end = i + 2 if (c == "\r" and i + 1 < n and text[i + 1] == "\n") else i + 1
+                    j = nl_end
+                    while j < n and text[j] in " \t":
+                        j += 1
+                    if j > nl_end and j < n and text[j] not in "\r\n":
+                        i = j
+                        bs = 0
+                        continue
                     end = i
                     break
                 if c == "\\":
@@ -992,8 +1041,7 @@ def _redact_yaml_passwords(text: str) -> str:
                             val_stripped[j] == "\\"
                             and j + 1 < vs_len
                             and val_stripped[j + 1] == "'"
-                            and j + 2 < vs_len
-                            and val_stripped[j + 2] not in ",}]\r\n \t"
+                            and not _is_yaml_sq_bs_close(val_stripped, j, vs_len)
                         ):
                             j += 2
                         elif val_stripped[j] == "'" and j + 1 < vs_len and val_stripped[j + 1] == "'":
@@ -1039,8 +1087,7 @@ def _redact_yaml_passwords(text: str) -> str:
                                 nxt_s[k] == "\\"
                                 and k + 1 < ns_len
                                 and nxt_s[k + 1] == "'"
-                                and k + 2 < ns_len
-                                and nxt_s[k + 2] not in ",}]\r\n \t"
+                                and not _is_yaml_sq_bs_close(nxt_s, k, ns_len)
                             ):
                                 k += 2
                             elif nxt_s[k] == "'" and k + 1 < ns_len and nxt_s[k + 1] == "'":

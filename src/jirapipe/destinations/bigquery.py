@@ -291,6 +291,10 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     )
 
 
+def _escape_bq_ident(name: str) -> str:
+    return name.replace("\\", "\\\\").replace("`", "\\`")
+
+
 def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaField]) -> dict[str, Any]:
     lower_row = {str(k).lower(): v for k, v in row.items()}
     out: dict[str, Any] = {}
@@ -322,7 +326,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
             else:
-                parsed_ts = parse_jira_timestamp(str(val))
+                parsed_ts = parse_jira_timestamp(_safe_str(val))
                 out[sf.name] = parsed_ts.isoformat() if parsed_ts is not None else None
         elif ftype == "DATE":
             if isinstance(val, datetime):
@@ -330,7 +334,7 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
             elif isinstance(val, date):
                 out[sf.name] = val.isoformat()
             else:
-                cand = str(val).strip()
+                cand = _safe_str(val).strip()
                 if _STRICT_DATE_RE.match(cand):
                     try:
                         date.fromisoformat(cand)
@@ -610,7 +614,7 @@ class BigQueryDestination:
             raise ValueError(f"since_days {since_days_val} is out of INT64 range.")
         else:
             since_days = since_days_val
-        clean_sk = _clean_json_str(str(source_key))
+        clean_sk = _clean_json_str(_safe_str(source_key))
         if not clean_sk.strip():
             raise ValueError("source_key must not be empty.")
         raw_tier = meta.get("tier")
@@ -619,14 +623,14 @@ class BigQueryDestination:
         elif isinstance(raw_tier, (bytes, bytearray)):
             tier_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_tier)))
         else:
-            tier_out = _clean_json_str(str(raw_tier))
+            tier_out = _clean_json_str(_safe_str(raw_tier))
         raw_site = meta.get("site_host")
         if raw_site is None:
             site_out = None
         elif isinstance(raw_site, (bytes, bytearray)):
             site_out = _clean_json_str(_encode_bytes_for_text(bytes(raw_site)))
         else:
-            site_out = _clean_json_str(str(raw_site))
+            site_out = _clean_json_str(_safe_str(raw_site))
         row = {
             "source_key": clean_sk,
             "watermark_utc": wm_iso,
@@ -677,11 +681,11 @@ class BigQueryDestination:
             cols = [sf.name for sf in schema_fields]
             non_pk = [c for c in cols if c.lower() != pk_low]
             update_clause = ", ".join(
-                f"T.`{c.replace('`', chr(92) + '`')}` = S.`{c.replace('`', chr(92) + '`')}`" for c in non_pk
+                f"T.`{_escape_bq_ident(c)}` = S.`{_escape_bq_ident(c)}`" for c in non_pk
             )
-            insert_cols = ", ".join(f"`{c.replace('`', chr(92) + '`')}`" for c in cols)
-            insert_vals = ", ".join(f"S.`{c.replace('`', chr(92) + '`')}`" for c in cols)
-            pk_esc = pk.replace("`", "\\`")
+            insert_cols = ", ".join(f"`{_escape_bq_ident(c)}`" for c in cols)
+            insert_vals = ", ".join(f"S.`{_escape_bq_ident(c)}`" for c in cols)
+            pk_esc = _escape_bq_ident(pk)
             merge_sql = (
                 f"MERGE `{target_id}` T USING `{staging_id}` S ON T.`{pk_esc}` = S.`{pk_esc}` "
                 f"WHEN MATCHED THEN UPDATE SET {update_clause} "
