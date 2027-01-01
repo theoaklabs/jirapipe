@@ -12,8 +12,14 @@ from typing import Any
 import psycopg
 from psycopg import sql
 
-from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _safe_json_dumps
+from jirapipe.destinations.parquet import _encode_bytes_for_text, _pk_str, _strip_trailing_zeros_exact
+from jirapipe.transform import (
+    CUSTOMFIELD_COL_RE,
+    SyncBatch,
+    _clean_json_str,
+    _safe_json_dumps,
+    _safe_str,
+)
 
 _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _PG_BIGINT_MIN = -(1 << 63)
@@ -49,6 +55,17 @@ def _parse_json_raw_num(s: str) -> Decimal:
         raise ValueError("Invalid JSON numeric literal") from exc
 
 
+def _is_valid_pg_json_decimal(val: Decimal) -> bool:
+    if not val.is_finite():
+        return False
+    exp = val.as_tuple().exponent
+    if not isinstance(exp, int):
+        return False
+    if val == 0:
+        return -16383 <= exp <= 131071
+    return -16383 <= val.adjusted() <= 131071 and exp >= -16383
+
+
 def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
     if _depth > _max_depth or val is None:
         return "null"
@@ -61,7 +78,7 @@ def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
     if isinstance(val, _JsonRawNum):
         if not val.is_finite():
             return "null"
-        if not (-16383 <= val.adjusted() <= 131072):
+        if not _is_valid_pg_json_decimal(val):
             return json.dumps(str(val))
         return str(val)
     if isinstance(val, Decimal):
@@ -75,7 +92,7 @@ def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
     if isinstance(val, dict):
         cleaned: dict[str, Any] = {}
         for k, v in val.items():
-            cleaned[_clean_json_str(str(k))] = v
+            cleaned[_clean_json_str(_safe_str(k))] = v
         parts = [
             f"{json.dumps(k, ensure_ascii=False)}:{_pg_json_dumps(cleaned[k], _depth=_depth + 1, _max_depth=_max_depth)}"
             for k in sorted(cleaned.keys())
@@ -85,7 +102,7 @@ def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
         return "[" + ",".join(
             _pg_json_dumps(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val
         ) + "]"
-    return json.dumps(_clean_json_str(str(val)), ensure_ascii=False)
+    return json.dumps(_clean_json_str(_safe_str(val)), ensure_ascii=False)
 
 
 def _prepare_pg_json_value(val: Any) -> str:
@@ -106,7 +123,9 @@ def _prepare_pg_json_value(val: Any) -> str:
         except (ValueError, InvalidOperation):
             return _pg_json_dumps(val)
     if isinstance(val, Decimal):
-        return str(val) if val.is_finite() else "null"
+        if not val.is_finite():
+            return "null"
+        return str(val) if _is_valid_pg_json_decimal(val) else json.dumps(str(val))
     return _pg_json_dumps(val)
 
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
@@ -451,6 +470,8 @@ class PostgresDestination:
         now = datetime.now(timezone.utc)
         meta = metadata or {}
         clean_source_key = _clean_json_str(str(source_key))
+        if not clean_source_key.strip():
+            raise ValueError("source_key must not be empty.")
         raw_tier = meta.get("tier")
         if raw_tier is None:
             tier = None
@@ -740,9 +761,32 @@ class PostgresDestination:
                     elif pg_type in _TEXT_PG_TYPES and isinstance(val, (bytes, bytearray)):
                         val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES:
-                        val = _clean_json_str(val if isinstance(val, str) else str(val))
+                        val = _clean_json_str(_safe_str(val))
                     elif pg_type and isinstance(val, (bytes, bytearray, list, dict, tuple)):
                         val = None
+                    elif pg_type in {"SMALLINT", "INTEGER", "BIGINT"} and isinstance(val, (float, Decimal)):
+                        _bounds = {
+                            "SMALLINT": (-32768, 32767),
+                            "INTEGER": (-2147483648, 2147483647),
+                            "BIGINT": (_PG_BIGINT_MIN, _PG_BIGINT_MAX),
+                        }[pg_type]
+                        if isinstance(val, float):
+                            if math.isfinite(val) and val.is_integer():
+                                ival = int(val)
+                                val = ival if (_bounds[0] <= ival <= _bounds[1]) else None
+                            else:
+                                val = None
+                        else:
+                            if not val.is_finite():
+                                val = None
+                            else:
+                                dn = _strip_trailing_zeros_exact(val)
+                                nexp = dn.as_tuple().exponent
+                                if isinstance(nexp, int) and nexp >= 0 and dn.adjusted() <= 20:
+                                    ival = int(dn)
+                                    val = ival if (_bounds[0] <= ival <= _bounds[1]) else None
+                                else:
+                                    val = None
                     elif (
                         pg_type == "SMALLINT"
                         and isinstance(val, int)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -34,11 +35,7 @@ _USER_INDICATOR_KEYS = frozenset({
     "accountid", "emailaddress", "email", "displayname", "username",
     "avatarurls", "accounttype",
 })
-_USER_LIKE_DICT_KEYS = frozenset({
-    "accountid", "emailaddress", "email", "displayname", "username",
-    "owner", "author", "approver", "user", "assignee", "reporter", "creator",
-    "avatarurls", "accounttype",
-})
+_USER_LIKE_DICT_KEYS = _USER_INDICATOR_KEYS | (_NESTED_PII_KEYS - _GENERIC_USER_OBJECT_KEYS)
 
 
 _USER_CONTAINER_KEYS = frozenset({
@@ -66,6 +63,25 @@ def _clean_json_str(s: str) -> str:
 _ACCOUNT_ID_QS_RE = re.compile(r"(accountId=)([^&\s]+)", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
+_MAX_SAFE_STR_INT_BITS = 14280
+
+
+def _safe_str(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > _MAX_SAFE_STR_INT_BITS:
+        return f"<int:{val.bit_length()}bits>"
+    return str(val)
+
+
+def _encode_bytes_for_json(raw_b: bytes) -> str:
+    try:
+        decoded = raw_b.decode("utf-8")
+        if "\x00" in decoded or _SURROGATE_RE.search(decoded) or decoded.startswith("base64:"):
+            return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
+        return decoded
+    except UnicodeDecodeError:
+        return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
 
 
 def _strip_nul(val: Any) -> Any:
@@ -90,22 +106,26 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
 def _sanitize_json_value(val: Any, _depth: int = 0, _max_depth: int = 64) -> Any:
     if _depth > _max_depth:
         return None
-    if val is None or isinstance(val, (bool, int)):
+    if val is None or isinstance(val, bool):
         return val
+    if isinstance(val, int):
+        return val if val.bit_length() <= _MAX_SAFE_STR_INT_BITS else None
     if isinstance(val, Decimal):
         return str(val) if val.is_finite() else None
     if isinstance(val, float):
         return val if math.isfinite(val) else None
+    if isinstance(val, (bytes, bytearray)):
+        return _encode_bytes_for_json(bytes(val))
     if isinstance(val, str):
         return _clean_json_str(val)
     if isinstance(val, dict):
         return {
-            _clean_json_str(str(k)): _sanitize_json_value(v, _depth=_depth + 1, _max_depth=_max_depth)
+            _clean_json_str(_safe_str(k)): _sanitize_json_value(v, _depth=_depth + 1, _max_depth=_max_depth)
             for k, v in val.items()
         }
     if isinstance(val, (list, tuple)):
         return [_sanitize_json_value(item, _depth=_depth + 1, _max_depth=_max_depth) for item in val]
-    return _clean_json_str(str(val))
+    return _clean_json_str(_safe_str(val))
 
 
 def _safe_json_dumps(val: Any, **kwargs: Any) -> str:
@@ -129,18 +149,18 @@ def _redact_url_account_id(url: str, salt: str) -> str:
 
 
 def _dict_get_clean(d: dict[str, Any], key: str) -> Any:
-    if key in d:
-        return d[key]
+    found: Any = None
     for k, v in d.items():
-        if _clean_json_str(str(k)) == key:
-            return v
-    return None
+        ck = _clean_json_str(k) if isinstance(k, str) else _clean_json_str(_safe_str(k))
+        if ck == key:
+            found = v
+    return found
 
 
 def _dict_has_clean(d: dict[str, Any], key: str) -> bool:
     if key in d:
         return True
-    return any(_clean_json_str(str(k)) == key for k in d.keys())
+    return any((_clean_json_str(k) if isinstance(k, str) else _clean_json_str(_safe_str(k))) == key for k in d.keys())
 
 
 def _is_adf_doc_dict(d: dict[str, Any]) -> bool:
@@ -171,21 +191,25 @@ def _redact_nested_pii(
     if _depth > _max_depth:
         return "[redacted-depth-limit]"
     if isinstance(val, dict):
-        raw_type = _dict_get_clean(val, "type")
+        clean_dict: dict[Any, Any] = {}
+        for k, v in val.items():
+            ck = _clean_json_str(k) if isinstance(k, str) else k
+            clean_dict[ck] = v
+        raw_type = _dict_get_clean(clean_dict, "type")
         is_mention = (
             isinstance(raw_type, str)
             and _clean_json_str(raw_type) == "mention"
-            and isinstance(_dict_get_clean(val, "attrs"), dict)
+            and isinstance(_dict_get_clean(clean_dict, "attrs"), dict)
         )
-        low_keys = {_clean_json_str(str(k)).lower() for k in val.keys()}
+        low_keys = {_clean_json_str(_safe_str(k)).lower() for k in clean_dict.keys()}
         dict_is_user_like = (
             _in_user_context
-            or bool(low_keys & (_USER_INDICATOR_KEYS | (_NESTED_PII_KEYS - _GENERIC_USER_OBJECT_KEYS)))
-            or _has_user_self_url(val)
+            or bool(low_keys & _USER_LIKE_DICT_KEYS)
+            or _has_user_self_url(clean_dict)
         )
         out: dict[str, Any] = {}
-        for k, v in val.items():
-            low_k = _clean_json_str(str(k)).lower()
+        for k, v in clean_dict.items():
+            low_k = _clean_json_str(_safe_str(k)).lower()
             child_user_ctx = low_k in _USER_CONTAINER_KEYS
             if is_mention and low_k == "attrs" and isinstance(v, dict):
                 out_attrs: dict[str, Any] = {}
@@ -363,7 +387,8 @@ def select_promoted_custom_fields(
     for meta in fields_meta:
         if not isinstance(meta, dict):
             continue
-        fid = str(meta.get("id") or "")
+        raw_fid = meta.get("id")
+        fid = _clean_json_str(raw_fid) if isinstance(raw_fid, str) else str(raw_fid or "")
         if CUSTOMFIELD_COL_RE.match(fid):
             candidates.add(fid)
     if extra_fids:
@@ -482,8 +507,11 @@ def find_sprint_field_id(fields_meta: list[dict[str, Any]]) -> str:
         if not isinstance(meta, dict):
             continue
         schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
-        if schema.get("custom") == "com.pyxis.greenhopper.jira:gh-sprint":
-            fid = str(meta.get("id") or "")
+        raw_custom = schema.get("custom")
+        clean_custom = _clean_json_str(raw_custom) if isinstance(raw_custom, str) else raw_custom
+        if clean_custom == "com.pyxis.greenhopper.jira:gh-sprint":
+            raw_fid = meta.get("id")
+            fid = _clean_json_str(raw_fid) if isinstance(raw_fid, str) else str(raw_fid or "")
             if fid:
                 return fid
     return "customfield_10020"
@@ -498,7 +526,8 @@ def extract_custom_fields_catalog(
     for meta in fields_meta:
         if not isinstance(meta, dict):
             continue
-        field_id = str(meta.get("id") or "")
+        raw_field_id = meta.get("id")
+        field_id = _clean_json_str(raw_field_id) if isinstance(raw_field_id, str) else str(raw_field_id or "")
         if not field_id:
             continue
         is_custom = bool(meta.get("custom")) or field_id.startswith("customfield_")
@@ -801,6 +830,15 @@ def reconstruct_field_history(
                     to_val = _hash_pii(to_val, active_salt)
                 if to_str is not None:
                     to_str = _hash_pii(to_str, active_salt)
+            elif active_salt and not exclude_free_text:
+                if isinstance(from_val, str) and "accountid=" in from_val.lower():
+                    from_val = _redact_url_account_id(from_val, active_salt)
+                if isinstance(from_str, str) and "accountid=" in from_str.lower():
+                    from_str = _redact_url_account_id(from_str, active_salt)
+                if isinstance(to_val, str) and "accountid=" in to_val.lower():
+                    to_val = _redact_url_account_id(to_val, active_salt)
+                if isinstance(to_str, str) and "accountid=" in to_str.lower():
+                    to_str = _redact_url_account_id(to_str, active_salt)
 
             events.append(
                 {
@@ -851,6 +889,11 @@ def reconstruct_field_history(
                 to_val_out = _hash_pii(to_val_out, active_salt)
             if to_str_out is not None:
                 to_str_out = _hash_pii(to_str_out, active_salt)
+        elif active_salt and not exclude_free_text:
+            if isinstance(to_val_out, str) and "accountid=" in to_val_out.lower():
+                to_val_out = _redact_url_account_id(to_val_out, active_salt)
+            if isinstance(to_str_out, str) and "accountid=" in to_str_out.lower():
+                to_str_out = _redact_url_account_id(to_str_out, active_salt)
         synthesized.append(
             {
                 "history_id": f"{stable_ref}:created:{canon_fid}",
@@ -936,7 +979,11 @@ def transform_issue_batch(
     now = synced_at or datetime.now(timezone.utc)
     clean_meta = [m for m in (fields_meta or []) if isinstance(m, dict)]
     sprint_field_id = find_sprint_field_id(clean_meta)
-    meta_by_id = {str(m.get("id")): m for m in clean_meta if m.get("id")}
+    meta_by_id = {
+        (_clean_json_str(m.get("id")) if isinstance(m.get("id"), str) else str(m.get("id"))): m
+        for m in clean_meta
+        if m.get("id")
+    }
     ft_fids, u_fids, ft_names, u_names = _classify_custom_fields(clean_meta)
 
     if not include_customfield_ddl:
@@ -1128,7 +1175,15 @@ def transform_issue_batch(
             "status_category": _strip_nul(status_cat.get("name")),
             "priority_name": _strip_nul(priority.get("name")),
             "resolution_name": _strip_nul(resolution.get("name")),
-            "summary": None if exclude_free_text else _strip_nul(fields.get("summary")),
+            "summary": (
+                None
+                if exclude_free_text
+                else (
+                    _redact_url_account_id(s_clean, active_salt)
+                    if active_salt and isinstance((s_clean := _strip_nul(fields.get("summary"))), str) and "accountid=" in s_clean.lower()
+                    else _strip_nul(fields.get("summary"))
+                )
+            ),
             "description_text": (
                 None
                 if exclude_free_text

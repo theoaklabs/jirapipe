@@ -18,11 +18,18 @@ from jirapipe.destinations.parquet import (
     _extract_pk_ci,
     _strip_trailing_zeros_exact,
 )
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import (
+    CUSTOMFIELD_COL_RE,
+    SyncBatch,
+    _clean_json_str,
+    _safe_json_dumps,
+    _safe_str,
+    parse_jira_timestamp,
+)
 
 _SF_INT_MAX = 10**38 - 1
 _SF_INT_MIN = -_SF_INT_MAX
-_SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z", re.ASCII)
+_SF_NUMBER_RE = re.compile(r"\A(?:NUMBER|NUMERIC|DECIMAL|FIXED)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\Z", re.ASCII)
 _STRICT_INT_STR_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
 _SF_TYPE_ALIASES: dict[str, str] = {
     "TEXT": "VARCHAR",
@@ -32,6 +39,10 @@ _SF_TYPE_ALIASES: dict[str, str] = {
     "DOUBLE PRECISION": "DOUBLE",
     "REAL": "DOUBLE",
     "SMALLINT": "BIGINT",
+    "TINYINT": "BIGINT",
+    "BYTEINT": "BIGINT",
+    "BOOL": "BOOLEAN",
+    "DATETIME": "TIMESTAMP_NTZ",
 }
 
 
@@ -285,6 +296,8 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if norm_type in {"DOUBLE", "FLOAT"}:
         if isinstance(val, (bool, bytes, bytearray)):
             return None
+        if isinstance(val, str) and "_" in val:
+            return None
         try:
             fval = float(val)
             return fval if math.isfinite(fval) else None
@@ -349,7 +362,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
     if isinstance(val, (bytes, bytearray)):
         return _encode_bytes_for_text(bytes(val))
-    return _clean_json_str(val if isinstance(val, str) else str(val))
+    return _clean_json_str(_safe_str(val))
 
 
 class SnowflakeDestination:
@@ -685,14 +698,17 @@ class SnowflakeDestination:
 
         stg_name = f"STG_{table_name.upper()}_{uuid.uuid4().hex[:8].upper()}"
         stg_fq = self._fq(stg_name)
-        pk_up = pk.upper()
-        col_defs = ", ".join(f'"{c.upper()}" {dtype}' for c, dtype in cols)
+        pk_up = pk.upper().replace('"', '""')
+        col_defs = ", ".join(f'"{c.upper().replace(chr(34), chr(34) * 2)}" {dtype}' for c, dtype in cols)
         col_names = [c for c, _ in cols]
-        col_list = ", ".join(f'"{c.upper()}"' for c in col_names)
+        col_list = ", ".join(f'"{c.upper().replace(chr(34), chr(34) * 2)}"' for c in col_names)
         placeholders = ", ".join(["%s"] * len(col_names))
         non_pk = [c for c in col_names if c.lower() != pk.lower()]
-        update_set = ", ".join(f'T."{c.upper()}" = S."{c.upper()}"' for c in non_pk)
-        insert_vals = ", ".join(f'S."{c.upper()}"' for c in col_names)
+        update_set = ", ".join(
+            f'T."{c.upper().replace(chr(34), chr(34) * 2)}" = S."{c.upper().replace(chr(34), chr(34) * 2)}"'
+            for c in non_pk
+        )
+        insert_vals = ", ".join(f'S."{c.upper().replace(chr(34), chr(34) * 2)}"' for c in col_names)
         chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
 
         cur = self.conn.cursor()

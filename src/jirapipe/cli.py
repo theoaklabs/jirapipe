@@ -21,17 +21,19 @@ from jirapipe.jira_client import JiraClient
 from jirapipe.license import LicenseError, verify_license_key
 from jirapipe.pipeline import run_sync
 
-_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer)\s*=\s*")
+_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer|apikey)\s*=\s*")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
+_PARAM_AUTH_HEADER_RE = re.compile(
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*)"""
+)
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
-        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}(?:\\*["'])?(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*))([^\r\n]+)
-      | ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey|NTLM|Negotiate)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["' ](?=[A-Za-z0-9._~+/=%:;!*$@-])|\\(?!["'\\ ])|[A-Za-z0-9._~+/=%:;!*$@-]){2,})
-      | (Bearer(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*(?!!))(?:\\*["'])?)((?:\\\\|\\["' ](?=[A-Za-z0-9._~+/=%:;!*$@-])|\\(?!["'\\ ])|[A-Za-z0-9._~+/=%:;!*$@-]){2,})
+        ((?:\\*["'])?Authorization(?:\\*["'])?[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}(?:\\*["'])?(?:Bearer|Basic|Token|ApiKey|NTLM|Negotiate)(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*)(?:\\*["'])?)((?:\\\\|\\["' ](?=[A-Za-z0-9._~+/=%:;!*$@-])|\\(?!["'\\ ])|[A-Za-z0-9._~+/=%:;!*$@-]){2,})
+      | (Bearer(?:[ \t]+(?:\r?\n[ \t]*){0,4}|(?:\r?\n[ \t]*){1,4}|:[ \t]*(?!!))(?:\\*["'])?)((?:\\\\|\\["' ](?=[A-Za-z0-9._~+/=%:;!*$@-])|\\(?!["'\\ ])|[A-Za-z0-9._~+/=%:;!*$@-]){2,})
       | (Basic(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:-]{4,})
-      | ((?:Token|ApiKey)(?:[ \t]+|:[ \t]*)(?:\\*["'])?)([A-Za-z0-9._~+/=%:;!*$@-]{8,})
+      | ((?:Token|ApiKey)(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*(?:\r?\n[ \t]*){0,2})(?:\\*["'])?)([A-Za-z0-9._~+/=%:;!*$@-]{8,})
     )"""
 )
 _JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
@@ -45,7 +47,7 @@ _NUMERIC_PASSWORD_RE = re.compile(
 )
 _ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,24}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_KEY_RE = re.compile(
     r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
@@ -77,12 +79,33 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             break
         out.append(text[pos : m.end()])
         i = m.end()
-        tm = _YAML_TAG_ANCHOR_AT_POS_RE.match(text, i)
-        if tm is not None:
-            i = tm.end()
-        if i >= n:
-            pos = i
+        tag_matched = False
+        while i < n:
+            tm = _YAML_TAG_ANCHOR_AT_POS_RE.match(text, i)
+            if tm is not None:
+                tag_matched = True
+                i = tm.end()
+                continue
+            if text[i] == "#":
+                nl = i
+                while nl < n and text[nl] not in "\r\n":
+                    nl += 1
+                if nl < n:
+                    if text[nl] == "\r" and nl + 1 < n and text[nl + 1] == "\n":
+                        nl += 2
+                    else:
+                        nl += 1
+                    while nl < n and text[nl] in " \t":
+                        nl += 1
+                out.append(text[i:nl])
+                i = nl
+                continue
             break
+        if i >= n or text[i] in ",}]\r\n":
+            if tag_matched:
+                out.append("***")
+            pos = i
+            continue
         ch = text[i]
         if ch == '"':
             i += 1
@@ -99,7 +122,13 @@ def _redact_yaml_flow_passwords(text: str) -> str:
         elif ch == "'":
             i += 1
             while i < n:
-                if text[i] == "\\":
+                if (
+                    text[i] == "\\"
+                    and i + 1 < n
+                    and text[i + 1] == "'"
+                    and i + 2 < n
+                    and text[i + 2] not in ",}]\r\n \t"
+                ):
                     i += 2
                 elif text[i] == "'":
                     if i + 1 < n and text[i + 1] == "'":
@@ -130,7 +159,13 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                 if c == "'":
                     i += 1
                     while i < n:
-                        if text[i] == "\\":
+                        if (
+                            text[i] == "\\"
+                            and i + 1 < n
+                            and text[i + 1] == "'"
+                            and i + 2 < n
+                            and text[i + 2] not in ",}]\r\n \t"
+                        ):
                             i += 2
                         elif text[i] == "'":
                             if i + 1 < n and text[i + 1] == "'":
@@ -158,7 +193,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
     return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
 _YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:!!?\S+|&\S+)(?:\s+|$))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:!!?[^\s,}\]]+|&[^\s,}\]]+)(?:[ \t]+|$))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -166,24 +201,95 @@ def _strip_yaml_tag_anchor(s: str) -> str:
     return _YAML_TAG_ANCHOR_PREFIX_RE.sub("", s)
 
 
+def _redact_param_auth_headers(text: str) -> str:
+    """Strictly O(n) redactor for Authorization: Digest / AWS4-HMAC-SHA256 headers."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _PARAM_AUTH_HEADER_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        prefix = m.group(0)
+        out.append(text[pos : m.end()])
+        after_auth_q = m.group(1) or ""
+        val_q = m.group(2) or ""
+        lead_q = ""
+        if m.start() > 0 and text[m.start() - 1] in ('"', "'"):
+            q_end = m.start() - 1
+            q_start = q_end
+            while q_start > 0 and text[q_start - 1] == "\\":
+                q_start -= 1
+            lead_q = text[q_start : q_end + 1]
+        if val_q:
+            open_q = val_q[-1]
+            open_bs = len(val_q) - 1
+        elif lead_q and not after_auth_q:
+            open_q = lead_q[-1]
+            open_bs = len(lead_q) - 1
+        else:
+            open_q = ""
+            open_bs = 0
+
+        if open_q:
+            i = m.end()
+            bs = 0
+            end = n
+            while i < n:
+                c = text[i]
+                if c in "\r\n":
+                    end = i
+                    break
+                if c == "\\":
+                    bs += 1
+                    i += 1
+                    continue
+                if c == open_q:
+                    is_close = _is_closing_escaped_quote(bs, open_bs) if open_bs > 0 else (bs % 2 == 0)
+                    if is_close:
+                        end = i - open_bs
+                        break
+                bs = 0
+                i += 1
+        else:
+            end = m.end()
+            while end < n and text[end] not in "\r\n":
+                end += 1
+            while end < n:
+                if text[end] == "\r" and end + 1 < n and text[end + 1] == "\n":
+                    nl_end = end + 2
+                elif text[end] == "\n":
+                    nl_end = end + 1
+                else:
+                    break
+                j = nl_end
+                while j < n and text[j] in " \t":
+                    j += 1
+                if j > nl_end and j < n and text[j] not in "\r\n":
+                    end = j
+                    while end < n and text[end] not in "\r\n":
+                        end += 1
+                else:
+                    break
+            if end > m.end() and text[end - 1] == "}" and "{" not in text[m.end() : end]:
+                end -= 1
+
+        out.append("***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else " ***")
+        pos = end
+    return "".join(out)
+
+
 def _redact_auth_match(m: re.Match[str]) -> str:
     if m.group(1) is not None:
-        prefix = m.group(1)
-        rest = m.group(2) or ""
-        tail = ""
-        m_tail = re.search(r"""([ \t]*\\*["'][ \t]*[,}]?|[ \t]*\})$""", rest)
-        if m_tail is not None and (prefix.lstrip().startswith(('"', "'", "\\")) or m_tail.group(1).lstrip().startswith("}")):
-            tail = m_tail.group(1)
-        return f"{prefix}***{tail}" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***{tail}"
-    if m.group(3) is not None:
-        tok = m.group(4) or ""
+        tok = m.group(2) or ""
         if len(tok) < 4 and "\\" not in tok:
             return m.group(0)
-        prefix = m.group(3)
+        prefix = m.group(1)
         return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
-    if m.group(5) is not None:
-        prefix = m.group(5)
-        tok = m.group(6) or ""
+    if m.group(3) is not None:
+        prefix = m.group(3)
+        tok = m.group(4) or ""
         if len(tok) < 4 and "\\" not in tok:
             return m.group(0)
         if "\n" in prefix:
@@ -200,15 +306,18 @@ def _redact_auth_match(m: re.Match[str]) -> str:
                 and any("A" <= c <= "Z" for c in tok_core)
                 and not is_title_word
             )
-            if not (has_non_alpha or has_mixed_case):
+            is_long_lower = len(tok_core) >= 12 and tok_core.islower() and tok_core.isalpha()
+            if not (has_non_alpha or has_mixed_case or is_long_lower):
                 return m.group(0)
         return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
-    if m.group(7) is not None:
-        prefix = m.group(7)
-        tok = m.group(8) or ""
+    if m.group(5) is not None:
+        prefix = m.group(5)
+        tok = m.group(6) or ""
+        is_token_api = False
     else:
-        prefix = m.group(9) or ""
-        tok = m.group(10) or ""
+        prefix = m.group(7) or ""
+        tok = m.group(8) or ""
+        is_token_api = True
     tok_core = tok[:-1] if len(tok) > 1 and tok[-1] in ".:," else tok
     has_non_alpha = any(not c.isalpha() for c in tok_core)
     is_title_word = (
@@ -222,7 +331,14 @@ def _redact_auth_match(m: re.Match[str]) -> str:
         and any("A" <= c <= "Z" for c in tok_core)
         and not is_title_word
     )
-    if has_non_alpha or has_mixed_case:
+    is_colon_long_lower = (
+        is_token_api
+        and ":" in prefix
+        and len(tok_core) >= 12
+        and tok_core.islower()
+        and tok_core.isalpha()
+    )
+    if has_non_alpha or has_mixed_case or is_colon_long_lower:
         return f"{prefix}***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{prefix} ***"
     return m.group(0)
 
@@ -872,7 +988,13 @@ def _redact_yaml_passwords(text: str) -> str:
                 if c == "'":
                     j += 1
                     while j < vs_len:
-                        if val_stripped[j] == "\\":
+                        if (
+                            val_stripped[j] == "\\"
+                            and j + 1 < vs_len
+                            and val_stripped[j + 1] == "'"
+                            and j + 2 < vs_len
+                            and val_stripped[j + 2] not in ",}]\r\n \t"
+                        ):
                             j += 2
                         elif val_stripped[j] == "'" and j + 1 < vs_len and val_stripped[j + 1] == "'":
                             j += 2
@@ -913,7 +1035,13 @@ def _redact_yaml_passwords(text: str) -> str:
                     if c == "'":
                         k += 1
                         while k < ns_len:
-                            if nxt_s[k] == "\\":
+                            if (
+                                nxt_s[k] == "\\"
+                                and k + 1 < ns_len
+                                and nxt_s[k + 1] == "'"
+                                and k + 2 < ns_len
+                                and nxt_s[k + 2] not in ",}]\r\n \t"
+                            ):
                                 k += 2
                             elif nxt_s[k] == "'" and k + 1 < ns_len and nxt_s[k + 1] == "'":
                                 k += 2
@@ -1094,6 +1222,7 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     text = _PEM_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "://" in text:
         text = _redact_uri_passwords(text)
+    text = _redact_param_auth_headers(text)
     text = _AUTH_HEADER_TOKEN_RE.sub(_redact_auth_match, text)
     text = _JSON_PASSWORD_RE.sub(r"\1***\3", text)
     text = _redact_escaped_json_password(text)

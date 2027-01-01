@@ -233,11 +233,11 @@ def run_sync(
         ):
             raise ValueError("--max-runtime-minutes must be a finite positive number.")
 
-    if client.cloud_id:
-        client.verify_cloud_id_binding()
-
     proj_list = validate_project_keys(projects)
     clean_jql_filter = _validate_jql_filter(jql_filter) if (jql_filter and jql_filter.strip()) else None
+
+    if client.cloud_id:
+        client.verify_cloud_id_binding()
     norm_site = client.site_url.rstrip("/").lower()
     raw_site = client.site_url.rstrip("/")
     scope_tail = [",".join(proj_list) or "ALL"]

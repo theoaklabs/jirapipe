@@ -25,7 +25,13 @@ from jirapipe.destinations.parquet import (
     merge_arrow_tables,
     rows_to_aligned_arrow_table,
 )
-from jirapipe.transform import SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import (
+    SyncBatch,
+    _clean_json_str,
+    _safe_json_dumps,
+    _sanitize_json_value,
+    parse_jira_timestamp,
+)
 
 
 _S3_BUCKET_RE = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
@@ -65,6 +71,8 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
         raise ValueError(f"Invalid S3 bucket in URI '{s3_uri}'.")
     if parsed.query or parsed.fragment:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain query, or fragment.")
+    if "//" in parsed.path:
+        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Path must not contain empty segments ('//').")
     prefix = parsed.path.strip("/")
     if prefix:
         parts = [p for p in prefix.split("/") if p]
@@ -313,7 +321,7 @@ class S3ParquetDestination:
         if metadata:
             for k, v in metadata.items():
                 if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[k] = _encode_bytes_for_text(bytes(v)) if isinstance(v, (bytes, bytearray)) else v
+                    entry[k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         obj_path = self._object_path("_jirapipe_state.json")
         if not isinstance(self.fs, pafs.S3FileSystem):

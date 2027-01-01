@@ -19,7 +19,14 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from jirapipe.transform import SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import (
+    SyncBatch,
+    _clean_json_str,
+    _safe_json_dumps,
+    _safe_str,
+    _sanitize_json_value,
+    parse_jira_timestamp,
+)
 
 TABLE_PKS: dict[str, str] = {
     "issues": "issue_id",
@@ -185,7 +192,7 @@ def _stringify_value(val: Any) -> str | None:
         return _encode_bytes_for_text(bytes(val))
     if isinstance(val, (list, dict, tuple)):
         return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
-    return _clean_json_str(val if isinstance(val, str) else str(val))
+    return _clean_json_str(_safe_str(val))
 
 
 def rows_to_aligned_arrow_table(
@@ -504,7 +511,7 @@ class ParquetDestination:
         if metadata:
             for k, v in metadata.items():
                 if k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[k] = _encode_bytes_for_text(bytes(v)) if isinstance(v, (bytes, bytearray)) else v
+                    entry[k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))
 

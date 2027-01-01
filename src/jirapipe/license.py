@@ -120,7 +120,10 @@ def _extract_host(site_url: str | None) -> str:
     if any(ch in raw for ch in ("\\", "%", ";", "@", "?", "#")):
         return ""
     has_scheme = "://" in raw
-    parsed = urlparse(raw if has_scheme else f"https://{raw}")
+    try:
+        parsed = urlparse(raw if has_scheme else f"https://{raw}")
+    except ValueError:
+        return ""
     if has_scheme and parsed.scheme.lower() != "https":
         return ""
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -142,6 +145,12 @@ def _extract_host(site_url: str | None) -> str:
         try:
             host = host.encode("idna").decode("ascii").rstrip(".").lower()
         except UnicodeError:
+            return ""
+        if not re.match(
+            r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z",
+            host,
+            re.ASCII,
+        ):
             return ""
     else:
         try:

@@ -76,6 +76,8 @@ def run_audit(
     if max_issues is not None and (isinstance(max_issues, bool) or max_issues < 1):
         raise ValueError("max_issues must be a positive integer.")
 
+    proj_list = validate_project_keys(projects)
+
     if client.cloud_id:
         client.verify_cloud_id_binding()
 
@@ -85,8 +87,6 @@ def run_audit(
         1 for f in fields_meta if str(f.get("id") or "").startswith("customfield_")
     )
     active_users = client.get_active_user_count_estimate()
-
-    proj_list = validate_project_keys(projects)
     if proj_list:
         joined = ", ".join(f'"{p}"' for p in proj_list)
         jql = f"project in ({joined}) AND updated >= -{int(days)}d ORDER BY updated ASC"

@@ -18,7 +18,14 @@ from jirapipe.destinations.parquet import (
     _extract_pk_ci,
     _strip_trailing_zeros_exact,
 )
-from jirapipe.transform import CUSTOMFIELD_COL_RE, SyncBatch, _clean_json_str, _safe_json_dumps, parse_jira_timestamp
+from jirapipe.transform import (
+    CUSTOMFIELD_COL_RE,
+    SyncBatch,
+    _clean_json_str,
+    _safe_json_dumps,
+    _safe_str,
+    parse_jira_timestamp,
+)
 
 _BQ_INT64_MIN = -(1 << 63)
 _BQ_INT64_MAX = (1 << 63) - 1
@@ -87,7 +94,7 @@ def _serialize_bq_numeric(
             return None
     if not d.is_finite():
         return None
-    max_prec = 38 if ftype == "NUMERIC" else 76
+    max_prec = 38 if ftype == "NUMERIC" else 77
     max_adj = 28 if ftype == "NUMERIC" else 38
     max_scale = 9 if ftype == "NUMERIC" else 38
     eff_scale = max_scale
@@ -305,11 +312,11 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
             elif isinstance(val, (bytes, bytearray)):
                 out[sf.name] = _encode_bytes_for_text(bytes(val))
             else:
-                out[sf.name] = _clean_json_str(val if isinstance(val, str) else str(val))
+                out[sf.name] = _clean_json_str(_safe_str(val))
         elif ftype == "BYTES":
             import base64
 
-            raw_b = bytes(val) if isinstance(val, (bytes, bytearray)) else str(val).encode("utf-8", "replace")
+            raw_b = bytes(val) if isinstance(val, (bytes, bytearray)) else _safe_str(val).encode("utf-8", "replace")
             out[sf.name] = base64.b64encode(raw_b).decode("ascii")
         elif ftype == "TIMESTAMP":
             if isinstance(val, datetime):
@@ -400,12 +407,14 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                     out[sf.name] = str(val)
             elif isinstance(val, float):
                 out[sf.name] = val if math.isfinite(val) else None
-            elif isinstance(val, (bool, int)):
+            elif isinstance(val, bool):
                 out[sf.name] = val
+            elif isinstance(val, int):
+                out[sf.name] = val if val.bit_length() <= 14280 else _safe_str(val)
             elif isinstance(val, str):
                 out[sf.name] = _clean_json_str(val)
             else:
-                out[sf.name] = _clean_json_str(str(val))
+                out[sf.name] = _clean_json_str(_safe_str(val))
     return out
 
 
@@ -667,11 +676,14 @@ class BigQueryDestination:
 
             cols = [sf.name for sf in schema_fields]
             non_pk = [c for c in cols if c.lower() != pk_low]
-            update_clause = ", ".join(f"T.`{c}` = S.`{c}`" for c in non_pk)
-            insert_cols = ", ".join(f"`{c}`" for c in cols)
-            insert_vals = ", ".join(f"S.`{c}`" for c in cols)
+            update_clause = ", ".join(
+                f"T.`{c.replace('`', chr(92) + '`')}` = S.`{c.replace('`', chr(92) + '`')}`" for c in non_pk
+            )
+            insert_cols = ", ".join(f"`{c.replace('`', chr(92) + '`')}`" for c in cols)
+            insert_vals = ", ".join(f"S.`{c.replace('`', chr(92) + '`')}`" for c in cols)
+            pk_esc = pk.replace("`", "\\`")
             merge_sql = (
-                f"MERGE `{target_id}` T USING `{staging_id}` S ON T.`{pk}` = S.`{pk}` "
+                f"MERGE `{target_id}` T USING `{staging_id}` S ON T.`{pk_esc}` = S.`{pk_esc}` "
                 f"WHEN MATCHED THEN UPDATE SET {update_clause} "
                 f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
             )

@@ -265,6 +265,12 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
     return proxies, no_proxy
 
 
+_STRICT_ASCII_HOST_RE = re.compile(
+    r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z",
+    re.ASCII,
+)
+
+
 def _is_valid_port(s: str) -> bool:
     return (
         1 <= len(s) <= 5
@@ -379,6 +385,8 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
                 continue
             rules.append(_NoProxyRule(host=str(ip), port=port, is_ip=True))
         except ValueError:
+            if not _STRICT_ASCII_HOST_RE.match(host_part):
+                continue
             rules.append(
                 _NoProxyRule(
                     host=host_part,
@@ -393,19 +401,24 @@ def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
 def _url_matches_no_proxy_rules(target_url: str, rules: list[_NoProxyRule]) -> bool:
     if not rules:
         return False
-    parsed = urlparse(target_url)
+    try:
+        parsed = urlparse(target_url)
+    except ValueError:
+        return False
     raw_host = (parsed.hostname or "").rstrip(".").lower()
     if not raw_host:
         return False
     if not raw_host.isascii():
         try:
-            raw_host = raw_host.encode("idna").decode("ascii").lower()
+            raw_host = raw_host.encode("idna").decode("ascii").rstrip(".").lower()
         except UnicodeError:
             return False
     try:
         target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(raw_host)
         norm_host = str(target_ip)
     except ValueError:
+        if not _STRICT_ASCII_HOST_RE.match(raw_host):
+            return False
         target_ip = None
         norm_host = raw_host
     scheme = parsed.scheme.lower()
@@ -502,7 +515,10 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError("Jira site_url must not be empty or contain whitespace.")
     if any(ch in raw for ch in ("\\", "%", ";")):
         raise ValueError("Jira site_url must not contain backslash, percent-encoding, or semicolon.")
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise ValueError("Jira site_url is not a valid URL.") from exc
     if parsed.scheme.lower() != "https":
         raise ValueError("Jira site_url must use https:// scheme.")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -549,6 +565,8 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     if ip is not None:
         _check_global_ip(ip, host)
     else:
+        if not _STRICT_ASCII_HOST_RE.match(host):
+            raise ValueError(f"Jira site_url host '{host}' contains invalid characters.")
         if "." not in host:
             raise ValueError(f"Jira site_url host '{host}' is not permitted.")
         labels = host.split(".")
