@@ -76,15 +76,15 @@ inputs:
     required: false
     default: "150"
   exclude_free_text:
-    description: "Null summary, description, sprint goal, and worklog comments (true/false)"
+    description: "Null summary, description, environment, free-text custom fields, sprint goal, and worklog comments (true/false)"
     required: false
     default: "false"
   hash_user_pii:
-    description: "Replace user display names with salted SHA-256 hashes (true/false)"
+    description: "Replace user names, account IDs, mentions, and user custom fields with salted SHA-256 hashes (true/false)"
     required: false
     default: "false"
   pii_salt:
-    description: "Optional salt for --hash-user-pii (sets JIRAPIPE_PII_SALT when non-empty)"
+    description: "Required when hash_user_pii is true (sets JIRAPIPE_PII_SALT when non-empty)"
     required: false
     default: ""
   json_output:
@@ -256,23 +256,27 @@ runs:
         DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")
 
         # Canonicalize and rewrite host credential paths inside $WORKSPACE to /data/... or mount read-only.
-        if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+        if [ "${JP_CMD}" = "sync" ] && [ "${JP_DEST}" = "bigquery" ] && [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
           if [ ! -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
             echo "::error::GOOGLE_APPLICATION_CREDENTIALS file not found on host" >&2
             exit 1
           fi
           CRED_ABS="$(realpath "${GOOGLE_APPLICATION_CREDENTIALS}")"
           RUNNER_TEMP_ABS=""
-          if [ -n "${RUNNER_TEMP:-}" ] && [ -d "${RUNNER_TEMP}" ]; then
+          if [ -n "${RUNNER_TEMP:-}" ] && [[ "${RUNNER_TEMP}" == /* ]] && [ "${RUNNER_TEMP}" != "/" ] && [ -d "${RUNNER_TEMP}" ]; then
             RUNNER_TEMP_ABS="$(realpath "${RUNNER_TEMP}")"
+            RUNNER_TEMP_LOGICAL="$(realpath -s "${RUNNER_TEMP}")"
           fi
+          NEED_RUNNER_TEMP="false"
           if [ -n "${RUNNER_TEMP_ABS}" ]; then
-            # Always mount $RUNNER_TEMP at identical path so GCP WIF external_account token files resolve,
-            # even when the credential JSON itself resides inside $WORKSPACE.
+            if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -q '"external_account"' "${CRED_ABS}" 2>/dev/null; then
+              NEED_RUNNER_TEMP="true"
+            fi
+          fi
+          if [ "${NEED_RUNNER_TEMP}" = "true" ]; then
             DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_ABS}:ro")
-            RUNNER_TEMP_NORM="${RUNNER_TEMP%/}"
-            if [ "${RUNNER_TEMP_NORM}" != "${RUNNER_TEMP_ABS}" ]; then
-              DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_NORM}:ro")
+            if [ "${RUNNER_TEMP_LOGICAL}" != "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_LOGICAL}" != "/" ]; then
+              DOCKER_EXTRA_MOUNTS+=(-v "${RUNNER_TEMP_ABS}:${RUNNER_TEMP_LOGICAL}:ro")
             fi
           fi
           case "${CRED_ABS}" in
@@ -289,7 +293,7 @@ runs:
               ;;
           esac
         fi
-        if [ -n "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" ]; then
+        if [ "${JP_CMD}" = "sync" ] && [ "${JP_DEST}" = "snowflake" ] && [ -n "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" ]; then
           if [ ! -f "${SNOWFLAKE_PRIVATE_KEY_PATH}" ]; then
             echo "::error::SNOWFLAKE_PRIVATE_KEY_PATH file not found on host" >&2
             exit 1
@@ -331,7 +335,8 @@ runs:
           if [ "${JP_SLAS}" = "true" ]; then ARGS+=(--include-jsm-slas); fi
           if [ "${JP_JSON}" = "true" ]; then ARGS+=(--json-output); fi
         elif [ "${JP_CMD}" = "sync" ]; then
-          ARGS+=(--dest "${JP_DEST}" --max-custom-field-columns "${JP_MAX_CF}")
+          ARGS+=(--dest "${JP_DEST}")
+          if [ -n "${JP_MAX_CF}" ]; then ARGS+=(--max-custom-field-columns "${JP_MAX_CF}"); fi
           if [ -n "${JP_JQL}" ]; then ARGS+=(--jql "${JP_JQL}"); fi
           if [ -n "${JP_SINCE_DAYS}" ]; then ARGS+=(--since-days "${JP_SINCE_DAYS}"); fi
           if [ -n "${JP_MAX_RUNTIME}" ]; then ARGS+=(--max-runtime-minutes "${JP_MAX_RUNTIME}"); fi

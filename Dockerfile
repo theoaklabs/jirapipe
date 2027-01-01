@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 LABEL org.opencontainers.image.source="https://github.com/theoaklabs/jirapipe" \
       org.opencontainers.image.url="https://www.theoaklabs.com/jirapipe" \
@@ -20,7 +20,7 @@ COPY sql ./sql
 RUN pip install --no-cache-dir ".[bigquery,snowflake]" \
     && rm -rf /app/build /app/src/*.egg-info \
     && groupadd --system jirapipe \
-    && useradd --system --gid jirapipe --create-home --shell /bin/sh jirapipe \
+    && useradd --system --gid jirapipe --no-create-home --shell /usr/sbin/nologin jirapipe \
     && mkdir -p /data \
     && chown -R root:root /app \
     && chown -R jirapipe:jirapipe /data

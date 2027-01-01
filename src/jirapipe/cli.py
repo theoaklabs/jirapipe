@@ -9,7 +9,7 @@ import math
 import os
 import re
 import sys
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import click
 
@@ -23,31 +23,114 @@ from jirapipe.pipeline import run_sync
 
 _PASSWORD_KEY_RE = re.compile(r"(?i)password\s*=\s*")
 _URI_PASSWORD_RE = re.compile(
-    r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]*:)([^/\s]+)(@)"
+    r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]*:)([^@\s]+)(@)"
 )
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)(?:\s+|:\s*)[A-Za-z0-9._~+/=%:-]{4,}"
+    r"(?i)\b(?:(Authorization\s*:\s*(?:Bearer|Basic))(?:\s+|:\s*)([A-Za-z0-9._~+/=%:-]{4,})|(Bearer)(?:\s+|:\s*)([A-Za-z0-9._~+/=%:-]{4,})|(Basic)(?:\s+|:\s*)(?=[A-Za-z0-9._~+/=%:-]*[0-9._~+/=%:-])[A-Za-z0-9._~+/=%:-]{4,})"
 )
 _JSON_PASSWORD_RE = re.compile(r'("password"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
-_ESCAPED_JSON_PASSWORD_RE = re.compile(
-    r'(\\"password\\"\s*:\s*\\")((?:[^"\\]|\\\\\\"|\\\\[^"\\]|\\[^"\\])*)(\\")',
-    re.IGNORECASE,
-)
+_JSON_BEARER_RE = re.compile(r'("bearer"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
+_KV_BEARER_RE = re.compile(r"(?i)\b(bearer\s*=\s*)([^\s&;\"']+)")
 _SINGLE_QUOTED_PASSWORD_RE = re.compile(
-    r"('password'\s*:\s*')((?:[^'\\]|\\.)*)(')",
+    r"('password'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
     re.IGNORECASE,
 )
 _NUMERIC_PASSWORD_RE = re.compile(
-    r'("password"\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?)',
+    r'((?:\\?")password(?:\\?")\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)',
     re.IGNORECASE,
 )
-_YAML_PASSWORD_RE = re.compile(
-    r"""(?im)^(\s*password\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)"""
-)
+_ESCAPED_JSON_KEY_RE = re.compile(r'\\"password\\"\s*:\s*\\"', re.IGNORECASE)
+_YAML_KEY_RE = re.compile(r"(?i)^([ \t]*password[ \t]*:[ \t]*)")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _redact_escaped_json_password(text: str) -> str:
+    """Linear-time redactor for nested JSON \\\"password\\\":\\\"...\\\" handling arbitrary backslash runs."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _ESCAPED_JSON_KEY_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.end()])
+        i = m.end()
+        closed = False
+        while i < n:
+            if text[i] == "\\":
+                bs_start = i
+                while i < n and text[i] == "\\":
+                    i += 1
+                bs_count = i - bs_start
+                if i < n and text[i] == '"':
+                    if bs_count % 2 == 1 and ((bs_count - 1) // 2) % 2 == 0:
+                        # Closing delimiter \" (odd backslash run where (n-1)/2 is even: 1, 5, ...).
+                        # Consume only the final \" as closing quote.
+                        out.append('***\\"')
+                        i += 1
+                        closed = True
+                        break
+                    i += 1
+            else:
+                i += 1
+        if not closed:
+            out.append("***")
+        pos = i
+    return "".join(out)
+
+
+def _redact_yaml_passwords(text: str) -> str:
+    """Linear-time redactor for YAML password: values (inline, quoted, doubled-quote, block scalars)."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _YAML_KEY_RE.match(line)
+        if not m:
+            out.append(line)
+            i += 1
+            continue
+        prefix = m.group(1)
+        rest = line[m.end() :]
+        base_indent = len(prefix) - len(prefix.lstrip(" \t"))
+        stripped_eol = rest.rstrip("\r\n")
+        eol = rest[len(stripped_eol) :]
+        val = stripped_eol
+        if not val.strip():
+            out.append(line)
+            i += 1
+            continue
+        if re.match(r"^[|>][+-]?\d*(?:\s*(?:#.*)?)?$", val):
+            out.append(f"{prefix}***{eol}")
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt.strip():
+                    out.append(nxt)
+                    i += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if nxt_indent > base_indent:
+                    nxt_eol = nxt[len(nxt.rstrip("\r\n")) :]
+                    nxt_pad = nxt[:nxt_indent]
+                    out.append(f"{nxt_pad}***{nxt_eol}")
+                    i += 1
+                else:
+                    break
+            continue
+        # Preserve trailing YAML comment if unquoted
+        if val[0] not in ('"', "'") and " #" in val:
+            comment = val[val.index(" #") :]
+            out.append(f"{prefix}***{comment}{eol}")
+        else:
+            out.append(f"{prefix}***{eol}")
+        i += 1
+    return "".join(out)
 
 
 def _redact_password_kv(text: str) -> str:
@@ -85,29 +168,33 @@ def _redact_password_kv(text: str) -> str:
             pos = min(i, n)
             continue
 
-        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", '"'):
-            quote = text[i + 1]
-            i += 2
-            while i < n:
-                if text[i] == "\\":
-                    bs_start = i
-                    while i < n and text[i] == "\\":
+        if ch == "\\" and i + 1 < n:
+            bs_start = i
+            while i < n and text[i] == "\\":
+                i += 1
+            bs_count = i - bs_start
+            if bs_count % 2 == 1 and i < n and text[i] in ("'", '"'):
+                quote = text[i]
+                i += 1
+                while i < n:
+                    if text[i] == "\\":
+                        inner_bs_start = i
+                        while i < n and text[i] == "\\":
+                            i += 1
+                        inner_bs_count = i - inner_bs_start
+                        if i < n and text[i] == quote:
+                            i += 1
+                            if inner_bs_count % 2 == 1 and ((inner_bs_count - 1) // 2) % 2 == ((bs_count - 1) // 2) % 2:
+                                break
+                    elif text[i] == quote:
                         i += 1
-                    bs_count = i - bs_start
-                    if i < n and text[i] == quote:
+                        break
+                    else:
                         i += 1
-                        if bs_count % 4 != 3:
-                            break
-                    elif i < n and bs_count % 2 == 1:
-                        i += 1
-                elif text[i] == quote:
-                    i += 1
-                    break
-                else:
-                    i += 1
-            out.append("***")
-            pos = min(i, n)
-            continue
+                out.append("***")
+                pos = min(i, n)
+                continue
+            i = bs_start
 
         val_start = i
         while i < n and text[i] not in " \t\r\n\v\f&;\"'":
@@ -132,12 +219,15 @@ def _extract_dsn_secrets(dsn: str | None) -> list[str]:
     if pw:
         cur = pw
         out.append(cur)
-        for _ in range(3):
+        for _ in range(6):
             decoded = unquote(cur)
             if not decoded or decoded == cur:
                 break
             out.append(decoded)
             cur = decoded
+        encoded = quote(cur, safe="")
+        if encoded and encoded != cur:
+            out.append(encoded)
     return out
 
 
@@ -147,12 +237,14 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     text = _PEM_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "://" in text:
         text = _URI_PASSWORD_RE.sub(r"\1***\3", text)
-    text = _AUTH_HEADER_TOKEN_RE.sub(r"\1 ***", text)
+    text = _AUTH_HEADER_TOKEN_RE.sub(lambda m: f"{m.group(1) or m.group(3) or m.group(5)} ***", text)
     text = _JSON_PASSWORD_RE.sub(r"\1***\3", text)
-    text = _ESCAPED_JSON_PASSWORD_RE.sub(r"\1***\3", text)
+    text = _JSON_BEARER_RE.sub(r"\1***\3", text)
+    text = _KV_BEARER_RE.sub(r"\1***", text)
+    text = _redact_escaped_json_password(text)
     text = _SINGLE_QUOTED_PASSWORD_RE.sub(r"\1***\3", text)
     text = _NUMERIC_PASSWORD_RE.sub(r"\1***", text)
-    text = _YAML_PASSWORD_RE.sub(r"\1***", text)
+    text = _redact_yaml_passwords(text)
     text = _redact_password_kv(text)
 
     pg_dsn = os.environ.get("POSTGRES_DSN")
@@ -566,14 +658,18 @@ def sync(
         )
 
     # Validate required destination args BEFORE opening JiraClient / making network calls.
-    if dest == "s3" and not s3_uri:
+    if dest == "s3" and not (s3_uri and s3_uri.strip()):
         raise click.ClickException("--s3-uri or JIRAPIPE_S3_URI is required for --dest s3.")
-    if dest == "postgres" and not postgres_dsn:
+    if dest == "postgres" and not (postgres_dsn and postgres_dsn.strip()):
         raise click.ClickException("--postgres-dsn or POSTGRES_DSN is required for --dest postgres.")
-    if dest == "bigquery" and not bq_project:
+    if dest == "bigquery" and not (bq_project and bq_project.strip()):
         raise click.ClickException("--bq-project or BQ_PROJECT is required for --dest bigquery.")
     if dest == "snowflake":
-        if not sf_account or not sf_user or not sf_database:
+        if not (
+            (sf_account and sf_account.strip())
+            and (sf_user and sf_user.strip())
+            and (sf_database and sf_database.strip())
+        ):
             raise click.ClickException(
                 "--sf-account, --sf-user, and --sf-database are required for --dest snowflake."
             )

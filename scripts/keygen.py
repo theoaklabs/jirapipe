@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ipaddress
 import json
 import os
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -27,8 +29,10 @@ def _b64url_encode(raw: bytes) -> str:
 
 def _normalize_site_host(raw: str) -> str:
     cleaned = raw.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in cleaned):
         raise ValueError(f"Invalid site hostname '{raw}'.")
+    if any(ch in cleaned for ch in ("\\", "%", ";")):
+        raise ValueError(f"Invalid characters in site hostname '{raw}'.")
     has_scheme = "://" in cleaned
     parsed = urlparse(cleaned if has_scheme else f"https://{cleaned}")
     if has_scheme and parsed.scheme.lower() != "https":
@@ -39,16 +43,34 @@ def _normalize_site_host(raw: str) -> str:
         raise ValueError(f"Site hostname must not include query or fragment: '{raw}'.")
     if parsed.path not in ("", "/"):
         raise ValueError(f"Site hostname must not include a path: '{raw}'.")
-    if parsed.port not in (None, 443):
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in site hostname '{raw}'.") from exc
+    if port not in (None, 443):
         raise ValueError(f"Site hostname must not include non-443 port: '{raw}'.")
     host = (parsed.hostname or "").rstrip(".").lower()
-    if not host:
+    if not host or any(ch in host for ch in ("\\", "%", ";")):
         raise ValueError(f"Invalid site hostname '{raw}'.")
     if ":" not in host:
         try:
             host = host.encode("idna").decode("ascii").rstrip(".").lower()
         except UnicodeError as exc:
             raise ValueError(f"Invalid IDNA site hostname '{raw}'.") from exc
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+        or host.endswith(".arpa")
+    ):
+        raise ValueError(f"Non-public site hostname is not permitted: '{raw}'.")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast):
+        raise ValueError(f"Non-public IP literal is not permitted as site hostname: '{raw}'.")
     return host
 
 
@@ -61,11 +83,12 @@ def init_keys(private_out: Path) -> str:
         encryption_algorithm=serialization.NoEncryption(),
     )
     private_out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = private_out.parent / f".{private_out.name}.{os.getpid()}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp_path, flags, 0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=private_out.parent,
+        prefix=f".{private_out.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
     try:
         fh = os.fdopen(fd, "wb")
     except Exception:

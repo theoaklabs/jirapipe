@@ -76,6 +76,9 @@ def run_audit(
     if max_issues is not None and (isinstance(max_issues, bool) or max_issues < 1):
         raise ValueError("max_issues must be a positive integer.")
 
+    if client.cloud_id:
+        client.verify_cloud_id_binding()
+
     raw_fields = client.get_fields()
     fields_meta = [f for f in raw_fields if isinstance(f, dict)]
     custom_fields_count = sum(
@@ -104,7 +107,12 @@ def run_audit(
             truncated = True
             break
         issues_count += 1
-        issue_ref = str(issue.get("id") or issue.get("key") or "")
+        raw_issue_id = issue.get("id")
+        issue_ref = (
+            str(raw_issue_id)
+            if raw_issue_id is not None and str(raw_issue_id) != ""
+            else str(issue.get("key") or "")
+        )
         histories = client.get_full_changelog(issue_ref, issue.get("changelog"))
         seen_hist_ids: set[str] = set()
         for hist in histories:
@@ -135,9 +143,16 @@ def run_audit(
                 if wl_total > len(inline_wls)
                 else inline_wls
             )
+            seen_wl_ids: set[str] = set()
             for wl in wls:
                 if not isinstance(wl, dict):
                     continue
+                raw_wl_id = wl.get("id")
+                if raw_wl_id is not None and str(raw_wl_id).strip():
+                    canon_wl_id = _format_history_id_part(str(raw_wl_id).strip())
+                    if canon_wl_id in seen_wl_ids:
+                        continue
+                    seen_wl_ids.add(canon_wl_id)
                 wl_ts = (
                     parse_jira_timestamp(wl.get("updated"))
                     or parse_jira_timestamp(wl.get("created"))

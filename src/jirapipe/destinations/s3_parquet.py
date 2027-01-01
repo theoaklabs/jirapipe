@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
 import pyarrow.fs as pafs
@@ -17,6 +18,7 @@ import pyarrow.parquet as pq
 from jirapipe.destinations.parquet import (
     TABLE_PKS,
     _normalize_utc,
+    _pk_str,
     _safe_partition_key,
     merge_arrow_tables,
     rows_to_aligned_arrow_table,
@@ -29,18 +31,31 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     if not isinstance(s3_uri, str):
         raise ValueError("Invalid S3 URI. Expected format: s3://bucket/prefix")
     raw = s3_uri.strip()
-    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+    if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
+    if "?" in raw or "#" in raw or "\\" in raw:
+        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain query, fragment, or backslash.")
     parsed = urlparse(raw)
     if parsed.scheme != "s3" or not parsed.netloc:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
-    if "@" in parsed.netloc or parsed.query or parsed.fragment:
-        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain userinfo, query, or fragment.")
+    if any(ch in parsed.netloc for ch in ("@", ":", "\\", "/")):
+        raise ValueError(f"Invalid S3 bucket in URI '{s3_uri}'.")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Must not contain query, or fragment.")
     prefix = parsed.path.strip("/")
     if prefix:
         parts = [p for p in prefix.split("/") if p]
-        if any(p == ".." for p in parts):
-            raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix must not contain '..'.")
+        for p in parts:
+            cand = p
+            for _ in range(5):
+                dec = unquote(cand)
+                if dec in (".", "..") or "\\" in dec:
+                    raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix contains unsafe segment.")
+                if dec == cand:
+                    break
+                cand = dec
+            if p in (".", "..") or "\\" in p:
+                raise ValueError(f"Invalid S3 URI '{s3_uri}'. Prefix must not contain '.' or '..'.")
         prefix = "/".join(parts)
     return parsed.netloc, prefix
 
@@ -68,8 +83,15 @@ class S3ParquetDestination:
                 fs_kwargs["region"] = region
             if endpoint_url:
                 ep = endpoint_url.strip()
-                if any(ch.isspace() or ord(ch) < 32 for ch in ep):
+                if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in ep):
                     raise ValueError("S3 endpoint_url must not contain whitespace or control characters.")
+                if any(ch in ep for ch in ("\\", ";", "?", "#")):
+                    raise ValueError("S3 endpoint_url must not contain backslash, semicolon, query, or fragment.")
+                if ":" in ep.split("/", 1)[0] and "://" not in ep:
+                    # Reject malformed schemes like "https:example.com" while allowing bare "host:port"
+                    before_colon = ep.split(":", 1)[0]
+                    if before_colon.isalpha():
+                        raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
                 parsed_ep = urlparse(ep if "://" in ep else f"https://{ep}")
                 if (
                     "@" in parsed_ep.netloc
@@ -78,13 +100,23 @@ class S3ParquetDestination:
                     or parsed_ep.password is not None
                 ):
                     raise ValueError("S3 endpoint_url must not contain embedded userinfo credentials.")
-                if parsed_ep.query or parsed_ep.fragment:
-                    raise ValueError("S3 endpoint_url must not contain query parameters or fragments.")
+                if parsed_ep.query or parsed_ep.fragment or parsed_ep.params:
+                    raise ValueError("S3 endpoint_url must not contain query parameters, params, or fragments.")
                 scheme = parsed_ep.scheme.lower()
                 if scheme not in ("http", "https"):
                     raise ValueError(f"Unsupported S3 endpoint_url scheme '{parsed_ep.scheme}'.")
-                if not parsed_ep.netloc:
+                try:
+                    _ = parsed_ep.port
+                except ValueError as exc:
+                    raise ValueError(f"Invalid port in S3 endpoint_url '{endpoint_url}'.") from exc
+                host_ep = (parsed_ep.hostname or "").rstrip(".").lower()
+                if not host_ep:
                     raise ValueError(f"Invalid S3 endpoint_url '{endpoint_url}'.")
+                if scheme == "http" and host_ep not in ("localhost", "127.0.0.1", "::1") and not host_ep.endswith(".localhost"):
+                    print(
+                        f"[JiraPipe] WARNING: Using plaintext http:// S3 endpoint '{host_ep}'.",
+                        file=sys.stderr,
+                    )
                 fs_kwargs["scheme"] = scheme
                 override = parsed_ep.netloc + (parsed_ep.path.rstrip("/") if parsed_ep.path else "")
                 fs_kwargs["endpoint_override"] = override
@@ -159,15 +191,20 @@ class S3ParquetDestination:
             return ids
         selector = pafs.FileSelector(issues_prefix, recursive=True)
         for entry in self.fs.get_file_info(selector):
-            if entry.type != pafs.FileType.File or not entry.path.endswith("part-00000.parquet"):
+            if entry.type != pafs.FileType.File or not entry.path.endswith("/part-00000.parquet"):
                 continue
             try:
                 with self.fs.open_input_file(entry.path) as fh:
                     tbl = pq.read_table(fh, columns=["issue_id"])
                 for val in tbl["issue_id"].to_pylist():
-                    if val is not None and str(val) != "":
-                        ids.add(str(val))
-            except Exception:
+                    key = _pk_str(val)
+                    if key:
+                        ids.add(key)
+            except Exception as exc:
+                print(
+                    f"[JiraPipe] WARNING: Failed reading existing issue IDs from '{entry.path}': {exc}",
+                    file=sys.stderr,
+                )
                 continue
         return ids
 
@@ -242,14 +279,13 @@ class S3ParquetDestination:
             if not ids_to_remove:
                 continue
             table = self._read_remote_parquet(entry.path)
-            if table is None:
+            if table is None or "issue_id" not in table.column_names:
                 continue
-            rows = table.to_pylist()
-            kept = [r for r in rows if str(r.get("issue_id") or "") not in ids_to_remove]
-            if len(kept) == len(rows):
+            mask_vals = [_pk_str(v) not in ids_to_remove for v in table["issue_id"].to_pylist()]
+            if all(mask_vals):
                 continue
-            if kept:
-                rewritten = rows_to_aligned_arrow_table(kept, existing_schema=table.schema)
+            if any(mask_vals):
+                rewritten = table.filter(pa.array(mask_vals, type=pa.bool_()))
                 self._write_remote_parquet(entry.path, rewritten)
             else:
                 self.fs.delete_file(entry.path)
@@ -260,30 +296,26 @@ class S3ParquetDestination:
         if batch.issues:
             if self.partition_issues_by_project:
                 latest_rows_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
-                passthrough_rows: list[tuple[str, dict[str, Any]]] = []
                 for row in batch.issues:
+                    iid = _pk_str(row.get("issue_id"))
+                    if not iid:
+                        continue
                     pkey = _safe_partition_key(row.get("project_key"))
                     rel = f"issues/project={pkey}/part-00000.parquet"
-                    iid = str(row.get("issue_id") or "")
-                    if iid:
-                        latest_rows_by_id[iid] = (rel, row)
-                        self._latest_issue_target[iid] = rel
-                    else:
-                        passthrough_rows.append((rel, row))
+                    latest_rows_by_id[iid] = (rel, row)
+                    self._latest_issue_target[iid] = rel
 
                 by_target: dict[str, list[dict[str, Any]]] = {}
                 for _, (rel, row) in latest_rows_by_id.items():
-                    by_target.setdefault(rel, []).append(row)
-                for rel, row in passthrough_rows:
                     by_target.setdefault(rel, []).append(row)
 
                 written = 0
                 for rel, rows in by_target.items():
                     self._stage_chunk(rel, "issue_id", rows)
-                    written += sum(1 for r in rows if r.get("issue_id") not in (None, ""))
+                    written += len(rows)
                 counts["issues"] = written
             else:
-                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                valid_issues = [r for r in batch.issues if _pk_str(r.get("issue_id"))]
                 if valid_issues:
                     self._stage_chunk("issues/part-00000.parquet", "issue_id", valid_issues)
                 counts["issues"] = len(valid_issues)
@@ -291,7 +323,7 @@ class S3ParquetDestination:
         for table_name, pk in TABLE_PKS.items():
             if table_name == "issues":
                 continue
-            rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
+            rows = [r for r in getattr(batch, table_name, []) if _pk_str(r.get(pk))]
             if rows:
                 self._stage_chunk(f"{table_name}/part-00000.parquet", pk, rows)
                 counts[table_name] = len(rows)
@@ -314,7 +346,7 @@ class S3ParquetDestination:
                 if self.partition_issues_by_project and rel_target.startswith("issues/project="):
                     incoming_rows = [
                         r for r in incoming_rows
-                        if not r.get("issue_id") or winning_rel_by_id.get(str(r.get("issue_id"))) == rel_target
+                        if _pk_str(r.get("issue_id")) and winning_rel_by_id.get(_pk_str(r.get("issue_id"))) == rel_target
                     ]
                     if not incoming_rows:
                         continue

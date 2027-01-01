@@ -216,6 +216,8 @@ def run_sync(
     pii_salt: str | None = None,
 ) -> SyncResult:
     """Run an incremental (or full) Jira Cloud sync respecting license entitlements."""
+    if isinstance(batch_size, bool) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer.")
     if since_days is not None and (isinstance(since_days, bool) or since_days <= 0):
         raise ValueError("--since-days must be a positive integer.")
     if max_runtime_minutes is not None:
@@ -327,6 +329,7 @@ def run_sync(
     )
 
     issues_fetched = 0
+    anonymous_issue_count = 0
     truncated = False
     timed_out = False
     total_counts: dict[str, int] = {}
@@ -336,17 +339,20 @@ def run_sync(
     defers_commit = bool(getattr(destination, "defers_commit", False))
 
     def wm_meta(*, is_partial: bool) -> dict[str, Any]:
-        return {
+        meta: dict[str, Any] = {
             "tier": effective_state_tier,
             "is_partial": is_partial,
             "since_days": since_days,
             "site_host": current_host,
             "partial_issues": (
-                len(known_issue_ids)
+                (len(known_issue_ids) + anonymous_issue_count)
                 if has_id_tracker
                 else ((prior_partial_issues + issues_fetched) if is_partial else 0)
             ),
         }
+        if client.cloud_id:
+            meta["cloud_id"] = client.cloud_id.lower()
+        return meta
 
     def flush(entries: list[dict]) -> None:
         nonlocal max_updated, batches_flushed
@@ -409,7 +415,8 @@ def run_sync(
         issue_id_str = str(issue.get("id") if issue.get("id") is not None else (issue.get("key") or ""))
         if entitlements.max_issues is not None:
             if has_id_tracker:
-                if issue_id_str not in known_issue_ids and len(known_issue_ids) >= entitlements.max_issues:
+                is_known = bool(issue_id_str) and issue_id_str in known_issue_ids
+                if not is_known and (len(known_issue_ids) + anonymous_issue_count) >= entitlements.max_issues:
                     truncated = True
                     break
             elif (prior_partial_issues + issues_fetched) >= entitlements.max_issues:
@@ -420,8 +427,11 @@ def run_sync(
             break
 
         issues_fetched += 1
-        if has_id_tracker and issue_id_str:
-            known_issue_ids.add(issue_id_str)
+        if has_id_tracker:
+            if issue_id_str:
+                known_issue_ids.add(issue_id_str)
+            else:
+                anonymous_issue_count += 1
         issue_ref = str(issue.get("id") if issue.get("id") is not None else (issue.get("key") or ""))
         histories = (
             client.get_full_changelog(issue_ref, issue.get("changelog")) if want_history else []

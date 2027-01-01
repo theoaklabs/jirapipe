@@ -102,7 +102,7 @@ Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`
 ### 6. Preflight Check (`doctor`), Privacy Flags & Exit Codes
 
 - **Preflight check:** Run `jirapipe doctor` (alias `verify-auth`) to validate Jira credentials, timezone, custom fields, JQL access, and optional JSM permissions before scheduling a sync. Check version anytime with `jirapipe --version`.
-- **Privacy & schema controls:** Use `--exclude-free-text` to null summary, description, sprint goal, and worklog comments; `--hash-user-pii` with `JIRAPIPE_PII_SALT` to replace user display names with salted SHA-256 hashes; and `--max-custom-field-columns` (default `150`, overflow stays in `custom_fields_json`).
+- **Privacy & schema controls:** Use `--exclude-free-text` to null summary, description, environment, free-text custom fields, sprint goal, and worklog comments; `--hash-user-pii` with `JIRAPIPE_PII_SALT` to replace user names, account IDs, mentions, and user custom fields with salted SHA-256 hashes; and `--max-custom-field-columns` (default `150`, overflow stays in `custom_fields_json`).
 - **Exit codes:** `0` success, `1` error or validation failure, `2` tier issue cap reached (watermark not advanced) or Click CLI argument parse error, `3` graceful pause at `--max-runtime-minutes` (re-run to resume from saved watermark).
 
 ## 30-Second Security Verification (Zero-Trust / InfoSec)
@@ -114,7 +114,7 @@ Use JiraPipe natively via the root GitHub Action (`uses: theoaklabs/jirapipe@v1`
 2. **Audit Outbound Egress Live:** Pass `--log-http-hosts` to confirm every HTTP request goes strictly to your Jira Cloud host.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.3
+   docker build -t internal/jirapipe https://github.com/theoaklabs/jirapipe.git#v1.2.4
    ```
 4. **Least-Privilege Jira Token:** Create a dedicated Jira user/bot with **Browse Projects** read-only access only (or pass `--scoped-token` / `--cloud-id`). Never use a Jira Admin token.
 

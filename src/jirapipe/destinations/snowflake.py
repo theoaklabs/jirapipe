@@ -179,7 +179,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         try:
             fval = float(val)
             return fval if math.isfinite(fval) else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
     if norm_type == "NUMBER" or norm_type.startswith("NUMBER("):
         if isinstance(val, bool):
@@ -200,13 +200,19 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if norm_type in {"BIGINT", "INT", "INTEGER"}:
         if isinstance(val, bool):
             return None
+        if isinstance(val, float):
+            return int(val) if (math.isfinite(val) and val.is_integer()) else None
+        if isinstance(val, Decimal):
+            return int(val) if (val.is_finite() and val == val.to_integral_value()) else None
         try:
             return int(val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
     if norm_type == "BOOLEAN":
         if isinstance(val, bool):
             return val
+        if isinstance(val, int) and val in (0, 1):
+            return bool(val)
         if isinstance(val, str):
             low = val.strip().lower()
             if low in {"true", "1", "yes"}:
@@ -214,7 +220,7 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
             if low in {"false", "0", "no"}:
                 return False
             return None
-        return bool(val)
+        return None
     if norm_type == "DATE":
         if isinstance(val, datetime):
             return _normalize_utc(val).date().isoformat()
@@ -235,6 +241,18 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
         return parsed_ts.isoformat() if parsed_ts is not None else None
     if isinstance(val, datetime):
         return _normalize_utc(val).isoformat()
+    if isinstance(val, (dict, list)):
+        from jirapipe.transform import _safe_json_dumps
+
+        return _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+    if isinstance(val, (bytes, bytearray)):
+        import base64
+
+        raw_b = bytes(val)
+        try:
+            return raw_b.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
     return val if isinstance(val, str) else str(val)
 
 
@@ -406,6 +424,26 @@ class SnowflakeDestination:
                         f'ALTER TABLE {self._fq("ISSUES")} ADD COLUMN IF NOT EXISTS "{col_name.upper()}" {sf_type}'
                     )
                     self._issue_columns[col_name] = sf_type
+                else:
+                    ex_type = self._issue_columns[col_name]
+                    if ex_type != sf_type and ex_type != "VARCHAR":
+                        if ex_type.startswith("NUMBER(") and sf_type == "DOUBLE":
+                            try:
+                                cur.execute(
+                                    f'ALTER TABLE {self._fq("ISSUES")} ALTER COLUMN "{col_name.upper()}" SET DATA TYPE DOUBLE'
+                                )
+                                self._issue_columns[col_name] = "DOUBLE"
+                            except Exception as exc:
+                                print(
+                                    f"[JiraPipe] WARNING: Could not widen Snowflake column '{col_name}' from {ex_type} to DOUBLE: {exc}",
+                                    file=sys.stderr,
+                                )
+                        else:
+                            print(
+                                f"[JiraPipe] WARNING: Snowflake column '{col_name}' is {ex_type} but incoming batch has {sf_type}; "
+                                "incompatible values may be stored as NULL.",
+                                file=sys.stderr,
+                            )
             self._safe_commit()
         except Exception:
             self._safe_rollback()
@@ -538,7 +576,7 @@ class SnowflakeDestination:
         col_names = [c for c, _ in cols]
         col_list = ", ".join(f'"{c.upper()}"' for c in col_names)
         placeholders = ", ".join(["%s"] * len(col_names))
-        non_pk = [c for c in col_names if c != pk]
+        non_pk = [c for c in col_names if c.lower() != pk.lower()]
         update_set = ", ".join(f'T."{c.upper()}" = S."{c.upper()}"' for c in non_pk)
         insert_vals = ", ".join(f'S."{c.upper()}"' for c in col_names)
         chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
@@ -587,12 +625,14 @@ class SnowflakeDestination:
                 else:
                     self._pending_customfield_types[fid] = "TEXT"
             if batch.issues:
-                self._pending_rows.setdefault("issues", []).extend(batch.issues)
-                counts["issues"] = len(batch.issues)
-            for table_name in SF_TABLE_SCHEMAS:
+                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                if valid_issues:
+                    self._pending_rows.setdefault("issues", []).extend(valid_issues)
+                counts["issues"] = len(valid_issues)
+            for table_name, (pk, _) in SF_TABLE_SCHEMAS.items():
                 if table_name == "issues":
                     continue
-                rows = getattr(batch, table_name, [])
+                rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
                 if rows:
                     self._pending_rows.setdefault(table_name, []).extend(rows)
                     counts[table_name] = len(rows)

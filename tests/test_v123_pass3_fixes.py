@@ -445,7 +445,7 @@ def test_destinations_and_sql_parity(tmp_path: Path):
     tis = (root / "sql" / "time_in_status.sql").read_text(encoding="utf-8")
     sla = (root / "sql" / "jsm_sla_compliance.sql").read_text(encoding="utf-8")
     assert "WHEN e.entered_at IS NULL THEN NULL" in tis
-    assert "COALESCE(c.breached, FALSE)" in sla
+    assert "c.breached IS NOT NULL" in sla and "c.breached = FALSE" in sla
 
 
 def test_cli_redaction_and_snowflake_prevalidation():

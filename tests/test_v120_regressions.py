@@ -210,7 +210,7 @@ def test_transform_immutable_pks_sanitization_privacy_and_cf_cap():
         {"id": "customfield_10002", "name": "BadFloat", "custom": True, "schema": {"type": "number"}},
         {"id": "customfield_10003", "name": "BigInt", "custom": True, "schema": {"type": "number"}},
         {"id": "customfield_10004", "name": "BadDate", "custom": True, "schema": {"type": "date"}},
-        {"id": "customfield_10005", "name": "Overflow", "custom": True, "schema": {"type": "string"}},
+        {"id": "customfield_10005", "name": "Overflow", "custom": True, "schema": {"type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"}},
     ]
     hists = [{"id": "9", "created": "2026-12-01T01:00:00Z", "items": [{"field": "status", "from": "1", "fromString": "Open", "to": "2", "toString": "Doing"}]}]
     wls = [{"id": "55", "timeSpentSeconds": 60, "comment": "Private note", "author": {"accountId": "u1", "displayName": "Alice Example"}}]

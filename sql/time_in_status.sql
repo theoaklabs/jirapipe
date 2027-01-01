@@ -12,7 +12,7 @@ WITH status_events AS (
         changed_at AS entered_at,
         LEAD(changed_at) OVER (
             PARTITION BY issue_id
-            ORDER BY changed_at ASC, is_initial_state DESC, history_id ASC
+            ORDER BY changed_at ASC, COALESCE(is_initial_state, FALSE) DESC, history_id ASC
         ) AS exited_at,
         is_initial_state
     FROM issue_field_history
@@ -35,7 +35,7 @@ SELECT
         WHEN e.entered_at IS NULL THEN NULL
         WHEN COALESCE(e.exited_at, CURRENT_TIMESTAMP) >= e.entered_at
         THEN ROUND(
-            EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0,
+            CAST(EXTRACT(EPOCH FROM (COALESCE(e.exited_at, CURRENT_TIMESTAMP) - e.entered_at)) / 3600.0 AS NUMERIC),
             2
         )
         ELSE 0.0

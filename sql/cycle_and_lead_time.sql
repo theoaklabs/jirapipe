@@ -26,12 +26,12 @@ SELECT
     -- Snowflake: DATEDIFF('second', i.created_at, i.resolved_at) / 3600.0
     CASE
         WHEN i.created_at IS NOT NULL AND i.resolved_at >= i.created_at
-        THEN ROUND(EXTRACT(EPOCH FROM (i.resolved_at - i.created_at)) / 3600.0, 2)
+        THEN ROUND(CAST(EXTRACT(EPOCH FROM (i.resolved_at - i.created_at)) / 3600.0 AS NUMERIC), 2)
         ELSE NULL
     END AS lead_time_hours,
     CASE
         WHEN f.started_at IS NOT NULL AND i.resolved_at >= f.started_at
-        THEN ROUND(EXTRACT(EPOCH FROM (i.resolved_at - f.started_at)) / 3600.0, 2)
+        THEN ROUND(CAST(EXTRACT(EPOCH FROM (i.resolved_at - f.started_at)) / 3600.0 AS NUMERIC), 2)
         ELSE NULL
     END AS cycle_time_hours
 FROM issues AS i

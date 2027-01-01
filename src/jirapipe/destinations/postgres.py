@@ -18,7 +18,7 @@ _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 ALLOWED_SQL_TYPES = {"TEXT", "DOUBLE PRECISION", "BOOLEAN", "TIMESTAMPTZ", "DATE", "JSONB"}
 _TEXT_PG_TYPES = frozenset({"TEXT", "CHARACTER VARYING"})
 _EXPECTED_PG_TYPE_FAMILIES: dict[str, frozenset[str]] = {
-    "DOUBLE PRECISION": frozenset({"DOUBLE PRECISION", "REAL", "NUMERIC"}),
+    "DOUBLE PRECISION": frozenset({"DOUBLE PRECISION", "NUMERIC"}),
     "BOOLEAN": frozenset({"BOOLEAN"}),
     "DATE": frozenset({"DATE"}),
     "TIMESTAMPTZ": frozenset({"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}),
@@ -430,10 +430,21 @@ class PostgresDestination:
                     else:
                         ex_type = existing[col_name]
                         expected_family = _EXPECTED_PG_TYPE_FAMILIES.get(sql_type, _TEXT_PG_TYPES)
-                        if sql_type == "DOUBLE PRECISION" and ex_type in {"SMALLINT", "INTEGER", "BIGINT"}:
+                        if sql_type == "DOUBLE PRECISION" and ex_type in {"SMALLINT", "INTEGER", "REAL"}:
                             cur.execute(
                                 sql.SQL(
                                     "ALTER TABLE {}.issues ALTER COLUMN {} TYPE DOUBLE PRECISION USING {}::DOUBLE PRECISION"
+                                ).format(
+                                    sql.Identifier(self.schema),
+                                    sql.Identifier(col_name),
+                                    sql.Identifier(col_name),
+                                )
+                            )
+                            added.append(col_name)
+                        elif sql_type == "DOUBLE PRECISION" and ex_type == "BIGINT":
+                            cur.execute(
+                                sql.SQL(
+                                    "ALTER TABLE {}.issues ALTER COLUMN {} TYPE NUMERIC USING {}::NUMERIC"
                                 ).format(
                                     sql.Identifier(self.schema),
                                     sql.Identifier(col_name),
@@ -450,8 +461,11 @@ class PostgresDestination:
                                 )
                             )
                             added.append(col_name)
-            if added and commit:
-                self._conn.commit()
+            if commit:
+                if added:
+                    self._conn.commit()
+                else:
+                    self._safe_rollback()
             return added
         except Exception:
             self._safe_rollback()
@@ -508,8 +522,10 @@ class PostgresDestination:
                         val = aware.isoformat() if pg_type in _TEXT_PG_TYPES else aware
                     elif isinstance(val, float) and not math.isfinite(val):
                         val = None
-                    elif pg_type in _TEXT_PG_TYPES and isinstance(val, (dict, list)):
-                        val = json.dumps(val, separators=(",", ":"), sort_keys=True, default=str)
+                    elif (pg_type in _TEXT_PG_TYPES or pg_type in {"JSON", "JSONB"}) and isinstance(val, (dict, list)):
+                        from jirapipe.transform import _safe_json_dumps
+
+                        val = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
                     elif pg_type in _TEXT_PG_TYPES and not isinstance(val, str):
                         val = str(val)
                 tup.append(val)

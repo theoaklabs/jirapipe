@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import uuid
 from datetime import date, datetime, timezone
@@ -45,6 +47,16 @@ def _normalize_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _pk_str(val: Any) -> str:
+    return "" if val is None or val == "" else str(val)
+
+
+def _normalize_utc_arrow_type(arrow_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_timestamp(arrow_type) and _arrow_type_family(arrow_type) == "timestamp_utc":
+        return pa.timestamp(arrow_type.unit, tz="UTC")
+    return arrow_type
+
+
 def _arrow_type_family(arrow_type: pa.DataType) -> str | None:
     if pa.types.is_null(arrow_type):
         return None
@@ -75,6 +87,13 @@ def _py_val_family(val: Any) -> str | None:
     if isinstance(val, bool):
         return "bool"
     if isinstance(val, Decimal):
+        if not val.is_finite():
+            return "decimal_overflow"
+        tup = val.as_tuple()
+        exp = tup.exponent if isinstance(tup.exponent, int) else 0
+        total_digits = max(len(tup.digits), abs(exp) + 1) if exp < 0 else len(tup.digits) + exp
+        if len(tup.digits) > 76 or total_digits > 76:
+            return "decimal_overflow"
         return "decimal"
     if isinstance(val, int):
         if val < _INT64_MIN or val > _INT64_MAX:
@@ -101,7 +120,11 @@ def _stringify_value(val: Any) -> str | None:
     if isinstance(val, date):
         return val.isoformat()
     if isinstance(val, (bytes, bytearray)):
-        return bytes(val).decode("utf-8", errors="replace")
+        raw_b = bytes(val)
+        try:
+            return raw_b.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"base64:{base64.b64encode(raw_b).decode('ascii')}"
     if isinstance(val, (list, dict)):
         return json.dumps(val, separators=(",", ":"), sort_keys=True, default=str)
     return str(val)
@@ -150,7 +173,13 @@ def rows_to_aligned_arrow_table(
                     fams.add("number")
                 else:
                     fams.add(vfam)
-        if len(fams) > 1 or "complex" in fams or "bigint_overflow" in fams or (has_float and has_unsafe_int):
+        if (
+            len(fams) > 1
+            or "complex" in fams
+            or "bigint_overflow" in fams
+            or "decimal_overflow" in fams
+            or (has_float and has_unsafe_int)
+        ):
             widen_to_string.add(col)
 
     normalized_rows: list[dict[str, Any]] = []
@@ -185,12 +214,17 @@ def rows_to_aligned_arrow_table(
 
     new_table = pa.table(arrays)
     if existing_schema is not None:
-        adjusted_fields = [
-            pa.field(fld.name, pa.string(), nullable=True)
-            if fld.name in widen_to_string
-            else fld
-            for fld in existing_schema
-        ]
+        adjusted_fields = []
+        for fld in existing_schema:
+            if fld.name in widen_to_string:
+                adjusted_fields.append(pa.field(fld.name, pa.string(), nullable=True))
+            else:
+                norm_type = _normalize_utc_arrow_type(fld.type)
+                need_nullable = fld.nullable or (fld.name not in new_table.column_names)
+                if norm_type != fld.type or need_nullable != fld.nullable:
+                    adjusted_fields.append(pa.field(fld.name, norm_type, nullable=need_nullable))
+                else:
+                    adjusted_fields.append(fld)
         adjusted_existing = pa.schema(adjusted_fields)
         unified = pa.unify_schemas([adjusted_existing, new_table.schema], promote_options="permissive")
         cols_data: dict[str, pa.Array] = {}
@@ -218,14 +252,27 @@ def merge_arrow_tables(
     merged: dict[str, dict[str, Any]] = {}
     existing_schema: pa.Schema | None = None
     if existing_table is not None:
-        existing_schema = existing_table.schema
+        norm_fields = [
+            pa.field(fld.name, _normalize_utc_arrow_type(fld.type), nullable=fld.nullable)
+            for fld in existing_table.schema
+        ]
+        existing_schema = pa.schema(norm_fields)
+        if existing_schema != existing_table.schema:
+            cols_cast = []
+            for idx, fld in enumerate(existing_table.schema):
+                col = existing_table.column(idx)
+                target_t = norm_fields[idx].type
+                if fld.type != target_t:
+                    col = col.cast(target_t)
+                cols_cast.append(col)
+            existing_table = pa.table(cols_cast, schema=existing_schema)
         for row in existing_table.to_pylist():
-            key = str(row.get(pk) or "")
+            key = _pk_str(row.get(pk))
             if key:
                 merged[key] = row
 
     for row in incoming_rows:
-        key = str(row.get(pk) or "")
+        key = _pk_str(row.get(pk))
         if key:
             merged[key] = row
 
@@ -293,9 +340,14 @@ class ParquetDestination:
             try:
                 tbl = pq.read_table(part_file, columns=["issue_id"])
                 for val in tbl["issue_id"].to_pylist():
-                    if val is not None and str(val) != "":
-                        ids.add(str(val))
-            except Exception:
+                    key = _pk_str(val)
+                    if key:
+                        ids.add(key)
+            except Exception as exc:
+                print(
+                    f"[JiraPipe] WARNING: Failed reading existing issue IDs from '{part_file}': {exc}",
+                    file=sys.stderr,
+                )
                 continue
         return ids
 
@@ -385,12 +437,13 @@ class ParquetDestination:
             if not ids_to_remove:
                 continue
             table = pq.read_table(part_file)
-            rows = table.to_pylist()
-            kept = [r for r in rows if str(r.get("issue_id") or "") not in ids_to_remove]
-            if len(kept) == len(rows):
+            if "issue_id" not in table.column_names:
                 continue
-            if kept:
-                rewritten = rows_to_aligned_arrow_table(kept, existing_schema=table.schema)
+            mask_vals = [_pk_str(v) not in ids_to_remove for v in table["issue_id"].to_pylist()]
+            if all(mask_vals):
+                continue
+            if any(mask_vals):
+                rewritten = table.filter(pa.array(mask_vals, type=pa.bool_()))
                 self._atomic_write_arrow(part_file, rewritten)
             else:
                 part_file.unlink(missing_ok=True)
@@ -423,23 +476,19 @@ class ParquetDestination:
 
         if batch.issues:
             if self.partition_issues_by_project:
-                # Keep only each issue_id's latest row within this batch (by write order).
+                # Keep only each valid issue_id's latest row within this batch (by write order).
                 latest_rows_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
-                passthrough_rows: list[tuple[str, dict[str, Any]]] = []
                 for row in batch.issues:
+                    iid = _pk_str(row.get("issue_id"))
+                    if not iid:
+                        continue
                     pkey = _safe_partition_key(row.get("project_key"))
                     rel = f"issues/project={pkey}/part-00000.parquet"
-                    iid = str(row.get("issue_id") or "")
-                    if iid:
-                        latest_rows_by_id[iid] = (rel, row)
-                        self._latest_issue_target[iid] = rel
-                    else:
-                        passthrough_rows.append((rel, row))
+                    latest_rows_by_id[iid] = (rel, row)
+                    self._latest_issue_target[iid] = rel
 
                 by_target: dict[str, list[dict[str, Any]]] = {}
                 for _, (rel, row) in latest_rows_by_id.items():
-                    by_target.setdefault(rel, []).append(row)
-                for rel, row in passthrough_rows:
                     by_target.setdefault(rel, []).append(row)
 
                 written = 0
@@ -447,7 +496,7 @@ class ParquetDestination:
                 for rel, rows in by_target.items():
                     self._write_or_stage(rel, "issue_id", rows)
                     for r in rows:
-                        iid = str(r.get("issue_id") or "")
+                        iid = _pk_str(r.get("issue_id"))
                         if iid:
                             batch_winning[iid] = rel
                             written += 1
@@ -455,7 +504,7 @@ class ParquetDestination:
                     self._prune_moved_issues_from_other_partitions(batch_winning)
                 counts["issues"] = written
             else:
-                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                valid_issues = [r for r in batch.issues if _pk_str(r.get("issue_id"))]
                 if valid_issues:
                     self._write_or_stage("issues/part-00000.parquet", "issue_id", valid_issues)
                 counts["issues"] = len(valid_issues)
@@ -463,7 +512,7 @@ class ParquetDestination:
         for table_name, pk in TABLE_PKS.items():
             if table_name == "issues":
                 continue
-            rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
+            rows = [r for r in getattr(batch, table_name, []) if _pk_str(r.get(pk))]
             if rows:
                 self._write_or_stage(f"{table_name}/part-00000.parquet", pk, rows)
                 counts[table_name] = len(rows)
@@ -485,7 +534,7 @@ class ParquetDestination:
                 if self.partition_issues_by_project and rel_target.startswith("issues/project="):
                     incoming_rows = [
                         r for r in incoming_rows
-                        if not r.get("issue_id") or winning_targets.get(str(r.get("issue_id"))) == rel_target
+                        if _pk_str(r.get("issue_id")) and winning_targets.get(_pk_str(r.get("issue_id"))) == rel_target
                     ]
                     if not incoming_rows:
                         continue

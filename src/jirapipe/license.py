@@ -114,7 +114,9 @@ def _extract_host(site_url: str | None) -> str:
     if not isinstance(site_url, str):
         return ""
     raw = site_url.strip()
-    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+    if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
+        return ""
+    if any(ch in raw for ch in ("\\", "%", ";")):
         return ""
     has_scheme = "://" in raw
     parsed = urlparse(raw if has_scheme else f"https://{raw}")
@@ -133,7 +135,7 @@ def _extract_host(site_url: str | None) -> str:
     if port not in (None, 443):
         return ""
     host = (parsed.hostname or "").rstrip(".").lower()
-    if not host:
+    if not host or any(ch in host for ch in ("\\", "%", ";")):
         return ""
     if ":" not in host:
         try:

@@ -9,8 +9,8 @@ SELECT
     SUM(CASE WHEN c.is_completed THEN 1 ELSE 0 END) AS completed_cycles,
     SUM(CASE WHEN c.breached THEN 1 ELSE 0 END) AS breached_cycles,
     ROUND(
-        100.0 * SUM(CASE WHEN c.is_completed AND NOT COALESCE(c.breached, FALSE) THEN 1 ELSE 0 END)
-        / NULLIF(SUM(CASE WHEN c.is_completed THEN 1 ELSE 0 END), 0),
+        100.0 * SUM(CASE WHEN c.is_completed AND c.breached = FALSE THEN 1 ELSE 0 END)
+        / NULLIF(SUM(CASE WHEN c.is_completed AND c.breached IS NOT NULL THEN 1 ELSE 0 END), 0),
         2
     ) AS compliance_pct,
     ROUND(AVG(CASE WHEN c.is_completed THEN c.elapsed_millis END) / 60000.0, 2) AS avg_elapsed_minutes,

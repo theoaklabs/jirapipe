@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote, urljoin, urlparse
 
+import httpcore
 import httpx
 
 from jirapipe import __version__
@@ -32,6 +33,7 @@ _BLOCKED_IPV6_NETS = (
     ipaddress.IPv6Network("::/96"),              # IPv4-compatible IPv6
     ipaddress.IPv6Network("::ffff:0:0:0/96"),    # IPv4-translated
     ipaddress.IPv6Network("2001::/32"),          # Teredo
+    ipaddress.IPv6Network("2001:20::/28"),       # ORCHIDv2
 )
 _SIXTOFOUR_NET = ipaddress.IPv6Network("2002::/16")
 
@@ -82,18 +84,22 @@ def _check_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, label: s
         raise ValueError(f"Jira site_url IP address '{label}' is not permitted.")
 
 
-def _assert_host_resolves_public(host: str) -> None:
+def _assert_host_resolves_public(host: str) -> list[str]:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
     if ip is not None:
         _check_global_ip(ip, host)
-        return
+        return [str(ip)]
     try:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
+    except socket.gaierror as exc:
+        raise ValueError(f"DNS resolution failed for host '{host}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for host '{host}'.")
+    validated: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         addr_str = str(info[4][0]).split("%", 1)[0]
         try:
@@ -101,12 +107,86 @@ def _assert_host_resolves_public(host: str) -> None:
         except ValueError:
             continue
         _check_global_ip(resolved_ip, f"{host} -> {addr_str}")
+        if addr_str not in seen:
+            seen.add(addr_str)
+            validated.append(addr_str)
+    if not validated:
+        raise ValueError(f"DNS resolution returned no valid IP addresses for host '{host}'.")
+    return validated
+
+
+class _PublicIPSyncBackend(httpcore.SyncBackend):
+    """Fail-closed httpcore network backend that resolves DNS, validates public IPs, and pins the connection."""
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        raw_host = host.strip("[]")
+        try:
+            ip = ipaddress.ip_address(raw_host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            _check_global_ip(ip, raw_host)
+            return super().connect_tcp(
+                raw_host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+        try:
+            infos = socket.getaddrinfo(raw_host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise httpcore.ConnectError(f"DNS resolution failed for '{raw_host}': {exc}") from exc
+        if not infos:
+            raise httpcore.ConnectError(f"DNS resolution returned no addresses for '{raw_host}'.")
+        validated_ips: list[str] = []
+        seen: set[str] = set()
+        for info in infos:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            _check_global_ip(resolved_ip, f"{raw_host} -> {addr_str}")
+            if addr_str not in seen:
+                seen.add(addr_str)
+                validated_ips.append(addr_str)
+        if not validated_ips:
+            raise httpcore.ConnectError(f"DNS resolution returned no valid IPs for '{raw_host}'.")
+        last_exc: Exception | None = None
+        for ip_str in validated_ips:
+            try:
+                return super().connect_tcp(
+                    ip_str,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except httpcore.ConnectError as exc:
+                last_exc = exc
+        raise last_exc if last_exc is not None else httpcore.ConnectError(f"Failed connecting to '{raw_host}'.")
+
+
+def _make_pinned_transport() -> httpx.HTTPTransport:
+    transport = httpx.HTTPTransport()
+    transport._pool._network_backend = _PublicIPSyncBackend()  # type: ignore[attr-defined]
+    return transport
 
 
 def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     raw = (site_url or "").strip()
-    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+    if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
         raise ValueError("Jira site_url must not be empty or contain whitespace.")
+    if any(ch in raw for ch in ("\\", "%", ";")):
+        raise ValueError("Jira site_url must not contain backslash, percent-encoding, or semicolon.")
     parsed = urlparse(raw)
     if parsed.scheme.lower() != "https":
         raise ValueError("Jira site_url must use https:// scheme.")
@@ -122,7 +202,7 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError(f"Jira site_url port {port} is not permitted; only HTTPS port 443 is allowed.")
 
     host = (parsed.hostname or "").rstrip(".").lower()
-    if not host:
+    if not host or any(ch in host for ch in ("\\", "%", ";")):
         raise ValueError("Jira site_url must include a valid hostname.")
 
     is_ipv6 = ":" in host
@@ -206,16 +286,34 @@ def _validate_api_path(path: str) -> str:
     ):
         raise JiraApiError(f"Refusing unsafe API path: {path!r}")
     path_only = path.split("?", 1)[0]
-    for candidate in (path_only, unquote(path_only)):
-        if "\\" in candidate or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+    low_path = path_only.lower()
+    if "%2f" in low_path or "%5c" in low_path:
+        raise JiraApiError(f"Refusing encoded path separator in API path: {path!r}")
+    candidate = path_only
+    for _ in range(5):
+        if "\\" in candidate or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in candidate):
             raise JiraApiError(f"Refusing unsafe decoded API path: {path!r}")
-        if any(seg in (".", "..") for seg in candidate.split("/")):
+        for seg in candidate.split("/"):
+            base_seg = seg.split(";", 1)[0]
+            if seg in (".", "..") or base_seg in (".", "..") or seg.startswith("..;"):
+                raise JiraApiError(f"Refusing traversal segment in API path: {path!r}")
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        if "%2f" in decoded.lower() or "%5c" in decoded.lower():
+            raise JiraApiError(f"Refusing double-encoded path separator in API path: {path!r}")
+        candidate = decoded
+    if "\\" in candidate or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in candidate):
+        raise JiraApiError(f"Refusing unsafe decoded API path: {path!r}")
+    for seg in candidate.split("/"):
+        base_seg = seg.split(";", 1)[0]
+        if seg in (".", "..") or base_seg in (".", "..") or seg.startswith("..;"):
             raise JiraApiError(f"Refusing traversal segment in API path: {path!r}")
     return path
 
 
-def _validate_issue_ref(issue_key: str) -> str:
-    raw = str(issue_key or "").strip()
+def _validate_issue_ref(issue_key: Any) -> str:
+    raw = "" if issue_key is None else str(issue_key).strip()
     if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or any(ord(ch) < 32 for ch in raw):
         raise JiraApiError(f"Invalid issue reference: {issue_key!r}")
     return quote(raw, safe="")
@@ -327,7 +425,7 @@ class JiraClient:
             auth=client_auth,
             timeout=timeout,
             headers=headers,
-            transport=transport,
+            transport=transport if transport is not None else _make_pinned_transport(),
             follow_redirects=False,
         )
 
@@ -348,13 +446,11 @@ class JiraClient:
         parsed_site = urlparse(site_url)
         expected_host = (parsed_site.hostname or "").rstrip(".").lower()
         expected_port = parsed_site.port
-        if transport is None:
-            _assert_host_resolves_public(expected_host)
         resp: httpx.Response | None = None
         with httpx.Client(
             base_url=site_url,
             timeout=timeout,
-            transport=transport,
+            transport=transport if transport is not None else _make_pinned_transport(),
             follow_redirects=False,
         ) as probe:
             for attempt in range(self.max_retries + 1):
@@ -428,8 +524,6 @@ class JiraClient:
         safe_path = _validate_api_path(path)
         target_url = urljoin(f"{self.api_base_url.rstrip('/')}/", safe_path.lstrip("/"))
         _enforce_same_host(target_url, self._expected_host, self._expected_port)
-        if self._transport is None:
-            _assert_host_resolves_public(self._expected_host)
 
         for attempt in range(self.max_retries + 1):
             try:
@@ -608,6 +702,7 @@ class JiraClient:
 
         safe_ref = _validate_issue_ref(issue_key)
         all_histories: list[dict[str, Any]] = []
+        seen_hist_ids: set[str] = set()
         start_at = 0
         max_results = 100
         for page_idx in range(_MAX_SUBPAGES):
@@ -634,6 +729,14 @@ class JiraClient:
                 break
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
+            page_ids = [str(v["id"]) for v in values if v.get("id") is not None]
+            if page_ids and all(pid in seen_hist_ids for pid in page_ids):
+                print(
+                    f"[JiraPipe] WARNING: Repeated changelog page detected for issue '{issue_key}'; stopping sub-pagination.",
+                    file=sys.stderr,
+                )
+                break
+            seen_hist_ids.update(page_ids)
             all_histories.extend(values)
             if "total" in data and data.get("total") is not None:
                 total = _parse_int(data.get("total"), expected_total or len(all_histories))
@@ -672,6 +775,7 @@ class JiraClient:
 
         safe_ref = _validate_issue_ref(issue_key)
         all_worklogs: list[dict[str, Any]] = []
+        seen_wl_ids: set[str] = set()
         start_at = 0
         max_results = 100
         for page_idx in range(_MAX_SUBPAGES):
@@ -698,6 +802,14 @@ class JiraClient:
                 break
             raw_vals = data.get("worklogs")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
+            page_ids = [str(v["id"]) for v in values if v.get("id") is not None]
+            if page_ids and all(pid in seen_wl_ids for pid in page_ids):
+                print(
+                    f"[JiraPipe] WARNING: Repeated worklog page detected for issue '{issue_key}'; stopping sub-pagination.",
+                    file=sys.stderr,
+                )
+                break
+            seen_wl_ids.update(page_ids)
             all_worklogs.extend(values)
             if "total" in data and data.get("total") is not None:
                 total = _parse_int(data.get("total"), expected_total or len(all_worklogs))
@@ -722,6 +834,7 @@ class JiraClient:
         """Fetch JSM SLA metrics for a service request; returns [] cleanly for non-JSM issues."""
         safe_ref = _validate_issue_ref(issue_key)
         all_slas: list[dict[str, Any]] = []
+        seen_sla_sigs: set[tuple[Any, ...]] = set()
         start = 0
         limit = 50
         for _ in range(_MAX_SUBPAGES):
@@ -733,6 +846,12 @@ class JiraClient:
             if resp.status_code == 401:
                 _raise_for_error(resp, f"GET /rest/servicedeskapi/request/{issue_key}/sla")
             if resp.status_code in (400, 403, 404):
+                if all_slas:
+                    print(
+                        f"[JiraPipe] WARNING: Returning partial SLA rows for issue '{issue_key}' (HTTP {resp.status_code}).",
+                        file=sys.stderr,
+                    )
+                    return all_slas
                 return []
             _raise_for_error(resp, f"GET /rest/servicedeskapi/request/{issue_key}/sla")
             data = _parse_json(resp, f"GET /rest/servicedeskapi/request/{issue_key}/sla")
@@ -740,6 +859,17 @@ class JiraClient:
                 break
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
+            page_sig = tuple(
+                str(v.get("id") if v.get("id") is not None else v.get("name") or "") for v in values
+            )
+            if page_sig and page_sig in seen_sla_sigs:
+                print(
+                    f"[JiraPipe] WARNING: Repeated SLA page detected for issue '{issue_key}'; stopping sub-pagination.",
+                    file=sys.stderr,
+                )
+                break
+            if page_sig:
+                seen_sla_sigs.add(page_sig)
             all_slas.extend(values)
             is_last = _is_true_flag(data.get("isLastPage")) if "isLastPage" in data else True
             if is_last or not values:
@@ -756,6 +886,7 @@ class JiraClient:
         Returns empty set() on 404 (JSM not installed). Returns None on 403 (cannot enumerate desks).
         """
         keys: set[str] = set()
+        seen_sd_sigs: set[tuple[str, ...]] = set()
         start = 0
         limit = 50
         for _ in range(_MAX_SUBPAGES):
@@ -767,20 +898,47 @@ class JiraClient:
             if resp.status_code == 401:
                 _raise_for_error(resp, "GET /rest/servicedeskapi/servicedesk")
             if resp.status_code == 404:
-                return set()
+                return keys if keys else set()
             if resp.status_code == 403:
+                if keys:
+                    print(
+                        "[JiraPipe] WARNING: Returning partial JSM service desk list (HTTP 403).",
+                        file=sys.stderr,
+                    )
+                    return keys
                 print(
                     "[JiraPipe] WARNING: Cannot list JSM service desks (HTTP 403); falling back to per-issue SLA probes.",
                     file=sys.stderr,
                 )
                 return None
             if resp.status_code >= 400:
-                return set()
+                if keys:
+                    print(
+                        f"[JiraPipe] WARNING: Returning partial JSM service desk list (HTTP {resp.status_code}).",
+                        file=sys.stderr,
+                    )
+                    return keys
+                print(
+                    f"[JiraPipe] WARNING: JSM service desk lookup returned HTTP {resp.status_code}; falling back to per-issue SLA probes.",
+                    file=sys.stderr,
+                )
+                return None
             data = _parse_json(resp, "GET /rest/servicedeskapi/servicedesk")
             if not isinstance(data, dict):
                 break
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
+            page_sig = tuple(
+                str(sd.get("id") if sd.get("id") is not None else sd.get("projectKey") or "") for sd in values
+            )
+            if page_sig and page_sig in seen_sd_sigs:
+                print(
+                    "[JiraPipe] WARNING: Repeated JSM service desk page detected; stopping sub-pagination.",
+                    file=sys.stderr,
+                )
+                break
+            if page_sig:
+                seen_sd_sigs.add(page_sig)
             for sd in values:
                 pkey = str(sd.get("projectKey") or "").strip().upper()
                 if pkey:
@@ -819,7 +977,7 @@ class JiraClient:
         active_count = 0
         start_at = 0
         page_size = 100
-        max_pages = 50
+        max_pages = 200
         prev_page_len: int | None = None
 
         for _ in range(max_pages):
@@ -860,6 +1018,8 @@ class JiraClient:
         include_jsm_slas: bool = False,
     ) -> dict[str, Any]:
         """Run read-only connectivity and permission checks for `jirapipe doctor`."""
+        if self.cloud_id:
+            self.verify_cloud_id_binding()
         checks: dict[str, dict[str, Any]] = {}
         ok = True
 

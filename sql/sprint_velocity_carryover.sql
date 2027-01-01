@@ -36,4 +36,5 @@ GROUP BY
     s.start_date,
     s.end_date,
     s.complete_date
-ORDER BY s.start_date DESC;
+-- BigQuery: ORDER BY s.start_date IS NULL ASC, s.start_date DESC
+ORDER BY s.start_date DESC NULLS LAST;

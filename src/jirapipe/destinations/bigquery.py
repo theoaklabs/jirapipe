@@ -179,6 +179,18 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
         if ftype == "STRING":
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
+            elif isinstance(val, (dict, list)):
+                from jirapipe.transform import _safe_json_dumps
+
+                out[sf.name] = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+            elif isinstance(val, (bytes, bytearray)):
+                import base64
+
+                raw_b = bytes(val)
+                try:
+                    out[sf.name] = raw_b.decode("utf-8")
+                except UnicodeDecodeError:
+                    out[sf.name] = f"base64:{base64.b64encode(raw_b).decode('ascii')}"
             else:
                 out[sf.name] = str(val)
         elif ftype == "TIMESTAMP":
@@ -218,21 +230,25 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 try:
                     fval = float(val)
                     out[sf.name] = fval if math.isfinite(fval) else None
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     out[sf.name] = None
         elif ftype in {"INT64", "INTEGER"}:
             if isinstance(val, bool):
                 out[sf.name] = None
             elif isinstance(val, float):
                 out[sf.name] = int(val) if (math.isfinite(val) and val.is_integer()) else None
+            elif isinstance(val, Decimal):
+                out[sf.name] = int(val) if (val.is_finite() and val == val.to_integral_value()) else None
             else:
                 try:
                     out[sf.name] = int(val)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     out[sf.name] = None
         elif ftype in {"BOOL", "BOOLEAN"}:
             if isinstance(val, bool):
                 out[sf.name] = val
+            elif isinstance(val, int) and val in (0, 1):
+                out[sf.name] = bool(val)
             elif isinstance(val, str):
                 low = val.strip().lower()
                 if low in {"true", "1", "yes"}:
@@ -242,7 +258,19 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
                 else:
                     out[sf.name] = None
             else:
-                out[sf.name] = bool(val)
+                out[sf.name] = None
+        elif isinstance(val, (dict, list)):
+            from jirapipe.transform import _safe_json_dumps
+
+            out[sf.name] = _safe_json_dumps(val, separators=(",", ":"), sort_keys=True)
+        elif isinstance(val, (bytes, bytearray)):
+            import base64
+
+            raw_b = bytes(val)
+            try:
+                out[sf.name] = raw_b.decode("utf-8")
+            except UnicodeDecodeError:
+                out[sf.name] = f"base64:{base64.b64encode(raw_b).decode('ascii')}"
         else:
             if isinstance(val, datetime):
                 out[sf.name] = _normalize_utc(val).isoformat()
@@ -336,19 +364,28 @@ class BigQueryDestination:
 
     def evolve_customfield_columns(self, customfield_types: dict[str, str]) -> list[bigquery.SchemaField]:
         issues_table = self.client.get_table(self._table_id("issues"))
-        existing_names = {f.name.lower() for f in issues_table.schema}
+        existing_types = {f.name.lower(): str(f.field_type).upper() for f in issues_table.schema}
         new_schema = list(issues_table.schema)
         added: list[bigquery.SchemaField] = []
 
         for col_name, sql_type in sorted(customfield_types.items()):
             if not CUSTOMFIELD_COL_RE.match(col_name):
                 raise ValueError(f"Unsafe customfield column name '{col_name}'.")
-            if col_name.lower() not in existing_names:
-                bq_type = SQL_TO_BQ_TYPE.get(sql_type, "STRING")
+            bq_type = SQL_TO_BQ_TYPE.get(sql_type, "STRING")
+            low_col = col_name.lower()
+            if low_col not in existing_types:
                 sf = bigquery.SchemaField(col_name, bq_type)
                 new_schema.append(sf)
                 added.append(sf)
-                existing_names.add(col_name.lower())
+                existing_types[low_col] = bq_type
+            else:
+                ex_type = existing_types[low_col]
+                if ex_type != bq_type and ex_type != "STRING":
+                    print(
+                        f"[JiraPipe] WARNING: BigQuery column '{col_name}' is {ex_type} but incoming batch has {bq_type}; "
+                        "BigQuery does not allow in-place widening to STRING, so incompatible values will be stored as NULL.",
+                        file=sys.stderr,
+                    )
 
         if added:
             issues_table.schema = new_schema
@@ -475,7 +512,7 @@ class BigQueryDestination:
                 self._load_json(payload, staging_id, job_config=job_cfg).result()
 
             cols = [sf.name for sf in schema_fields]
-            non_pk = [c for c in cols if c != pk]
+            non_pk = [c for c in cols if c.lower() != pk_low]
             update_clause = ", ".join(f"T.`{c}` = S.`{c}`" for c in non_pk)
             insert_cols = ", ".join(f"`{c}`" for c in cols)
             insert_vals = ", ".join(f"S.`{c}`" for c in cols)
@@ -505,12 +542,14 @@ class BigQueryDestination:
                 else:
                     self._pending_customfield_types[fid] = "TEXT"
             if batch.issues:
-                self._pending_rows.setdefault("issues", []).extend(batch.issues)
-                counts["issues"] = len(batch.issues)
-            for table_name in BQ_TABLE_SCHEMAS:
+                valid_issues = [r for r in batch.issues if r.get("issue_id") not in (None, "")]
+                if valid_issues:
+                    self._pending_rows.setdefault("issues", []).extend(valid_issues)
+                counts["issues"] = len(valid_issues)
+            for table_name, (pk, _) in BQ_TABLE_SCHEMAS.items():
                 if table_name == "issues":
                     continue
-                rows = getattr(batch, table_name, [])
+                rows = [r for r in getattr(batch, table_name, []) if r.get(pk) not in (None, "")]
                 if rows:
                     self._pending_rows.setdefault(table_name, []).extend(rows)
                     counts[table_name] = len(rows)
