@@ -258,7 +258,16 @@ SF_TABLE_SCHEMAS: dict[str, tuple[str, list[tuple[str, str]]]] = {
 
 
 def _normalize_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return (
+            datetime.min.replace(tzinfo=timezone.utc)
+            if dt.year == 1
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
 
 
 def load_snowflake_private_key_der(
@@ -718,6 +727,8 @@ class SnowflakeDestination:
         def _get_ci(r: dict[str, Any], col: str) -> Any:
             col_low = col.lower()
             is_pk_col = col_low == pk.lower()
+            if is_pk_col and pk in r and _is_nonempty_pk_val(r[pk]):
+                return r[pk]
             if col in r:
                 v = r[col]
                 if is_pk_col:

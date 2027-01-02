@@ -320,7 +320,7 @@ def run_sync(
     ):
         try:
             prior_partial_issues = max(0, int(state_meta.get("partial_issues") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             prior_partial_issues = 0
 
     if full_refresh:

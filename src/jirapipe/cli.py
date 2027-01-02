@@ -21,12 +21,13 @@ from jirapipe.jira_client import JiraClient
 from jirapipe.license import LicenseError, verify_license_key
 from jirapipe.pipeline import run_sync
 
-_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer|api_?key|token|secret)\s*=\s*")
+_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer|api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)\s*=\s*")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
+_PARAM_ASSIGN_START_RE = re.compile(r"""["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=""")
 _PARAM_AUTH_HEADER_RE = re.compile(
-    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|(?:\r?\n|\\r\\n|\\n)[ \t]*|\\*["'](?:(?=[^\r\n,}\]\s])|[ \t]{1,32}(?=["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=)|(?:\r?\n[ \t]+){1,4}(?=["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=))))"""
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|(?:\r?\n|\\{1,2}r\\{1,2}n|\\{1,2}n)[ \t]*|\\*["'](?:(?=[^\r\n,}\]\s])|[ \t]+(?=["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=)|(?:\r?\n[ \t]*){1,4}(?=["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=))))"""
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
@@ -36,21 +37,21 @@ _AUTH_HEADER_TOKEN_RE = re.compile(
       | ((?:Token|ApiKey)(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*(?:\r?\n[ \t]*){0,2})(?:\\*["'])?)([A-Za-z0-9._~+/=%:;!*$@-]{8,})
     )"""
 )
-_JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer|api_?key|token|secret)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
+_JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer|api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
 _SINGLE_QUOTED_PASSWORD_RE = re.compile(
-    r"('(?:password|bearer|api_?key|token|secret)'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
+    r"('(?:password|bearer|api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
     re.IGNORECASE,
 )
 _NUMERIC_PASSWORD_RE = re.compile(
-    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer|api_?key|token|secret)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
+    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer|api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
     re.IGNORECASE,
 )
-_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer|api_?key|token|secret)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
+_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer|api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|bearer|api_?key)["']?)[ \t]*:[ \t]*|[ \t]*(?:-[ \t]+)?(?:["']?(?:token|secret)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*|[ \t]*(?:-[ \t]+)?(?:["']?(?:api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_KEY_RE = re.compile(
-    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer|api_?key|token|secret)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
+    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer|api_?key|api_?token|access_?token|client_?secret|x-api-key|token|secret)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
 )
 
 
@@ -253,9 +254,9 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                 out.append("***")
             pos = i
     return "".join(out)
-_YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
-_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t]+|(?=[,}\]{\[\"']|$)))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$)))+")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S*)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t]+|(?=[,}\]{\[\"']|$))|&[ \t]*(?=[{\[\"'|>]))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$))|&[ \t]*(?=[{\[\"'|>]))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -303,6 +304,7 @@ def _redact_param_auth_headers(text: str) -> str:
             and not (val_q and sep.startswith(val_q))
             and sep
             and (sep.startswith(("\\n", "\\r")) or (sep[0] in "\r\n" and not sep.endswith((" ", "\t"))))
+            and not _PARAM_ASSIGN_START_RE.match(text, m.end())
         ):
             pos = m.end()
             continue
@@ -495,7 +497,7 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
     nearest_delim = end
     for i in range(end - 1, colon, -1):
         ch = text[i]
-        if ch in "/?#":
+        if ch in "/?#,;":
             nearest_delim = i
         elif ch == "@":
             ats_rev.append(i)
@@ -522,11 +524,23 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
                 seen_delim = True
                 if ch in "?#":
                     seen_qf = True
+            elif ch in ",;":
+                tail_seg = text[j + 1 : cur_pos]
+                if "=" in tail_seg or tail_seg.lower().startswith("mailto:"):
+                    seen_qf = True
         has_delim_before[i] = seen_delim
         has_qf_before[i] = seen_qf
         prev_pos = cur_pos
 
     m = len(ats)
+    has_later_real: list[bool] = [False] * m
+    seen_real = False
+    for i in range(m - 1, -1, -1):
+        has_later_real[i] = seen_real
+        if i == m - 1 or at_delims[i] < ats[i + 1]:
+            if _looks_like_real_host(text[ats[i] + 1 : at_delims[i]].rstrip(")>],;\"'\\}")):
+                seen_real = True
+
     is_real: list[bool] = [False] * m
     host_cand: list[bool] = [False] * m
     is_strong: list[bool] = [False] * m
@@ -543,16 +557,22 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
         clean_segs[i] = clean_seg
         is_path_at_prefix[i] = at_pos > colon + 1 and text[at_pos - 1] == "/"
         real = _looks_like_real_host(clean_seg)
-        is_dotless_host = (
+        dotless_label_ok = (
             bool(clean_seg)
             and not is_path_at_prefix[i]
-            and d < end
-            and text[d] == "/"
             and not has_qf_before[i]
             and clean_seg[0] != "-"
             and clean_seg[-1] != "-"
             and all(c.isascii() and (c.isalnum() or c == "-") for c in clean_seg)
         )
+        is_dotless_host = dotless_label_ok and d < end and text[d] in "/?#"
+        if not is_dotless_host and dotless_label_ok and d < end and text[d] in ",;":
+            if i == m - 1:
+                is_dotless_host = True
+            else:
+                after_sep = text[d + 1 : ats[i + 1]]
+                if after_sep.lower().startswith("mailto:") or "=" in after_sep or not has_later_real[i]:
+                    is_dotless_host = True
         is_real[i] = real
         host_cand[i] = real or is_dotless_host
         has_path_after = d < end and text[d] == "/"
@@ -755,7 +775,7 @@ def _redact_uri_passwords(text: str) -> str:
                 is_dotless_cand = (
                     bool(cand)
                     and h_end < ns
-                    and text[h_end] == "/"
+                    and text[h_end] in "/?#"
                     and cand[0] != "-"
                     and cand[-1] != "-"
                     and all(c.isascii() and (c.isalnum() or c == "-") for c in cand)
@@ -766,6 +786,7 @@ def _redact_uri_passwords(text: str) -> str:
             has_scheme = ns < next_sep and text[ns].isascii() and text[ns].isalpha()
             is_sep_uri = has_scheme and (
                 (is_host_port_prefix and first_delim < ns and text[ns - 1] in ",;=?&#()<>\"'")
+                or (text[ns - 1] in "?#" and first_delim != -1 and first_delim < ns)
                 or found_completed_host
                 or not valid_userinfo_prefix
                 or (open_q != "" and seg_next_q != -1 and seg_next_q < ns)
@@ -775,7 +796,7 @@ def _redact_uri_passwords(text: str) -> str:
                 and valid_userinfo_prefix
                 and (
                     last_at > next_sep + 2
-                    or (seg_last_any_at > next_sep + 2 and text[ns - 1] not in ",;\"'()[]{}<>")
+                    or (seg_last_any_at > next_sep + 2 and text[ns - 1] not in ",;\"'()[]{}<>?#")
                 )
             ):
                 scan_from = next_sep + 3
@@ -900,7 +921,15 @@ def _redact_uri_passwords(text: str) -> str:
                                 c_la = text[la]
                                 if c_la == "@":
                                     saw_at = True
-                                elif c_la == ":" and la + 2 < n and text[la + 1 : la + 3] == "//" and saw_at:
+                                elif c_la == ":" and la + 2 < n and text[la + 1 : la + 3] == "//" and (
+                                    saw_at
+                                    or (
+                                        la > i + 2
+                                        and text[i + 2].isascii()
+                                        and text[i + 2].isalpha()
+                                        and all(c.isalnum() or c in "+.-" for c in text[i + 2 : la])
+                                    )
+                                ):
                                     saw_sep_la = True
                                     break
                                 elif c_la == open_q:

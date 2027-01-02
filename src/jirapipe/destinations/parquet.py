@@ -57,7 +57,16 @@ def _safe_partition_key(raw: Any) -> str:
 
 
 def _normalize_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return (
+            datetime.min.replace(tzinfo=timezone.utc)
+            if dt.year == 1
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
 
 
 _UTC_TZ_ALIASES = frozenset({"UTC", "+00:00", "ETC/UTC", "Z", "GMT", "ETC/GMT", "UNIVERSAL"})
@@ -200,6 +209,8 @@ def _stringify_value(val: Any) -> str | None:
 def rows_to_aligned_arrow_table(
     rows: list[dict[str, Any]],
     existing_schema: pa.Schema | None = None,
+    *,
+    pk: str | None = None,
 ) -> pa.Table:
     """Convert row dicts to a PyArrow Table aligned with any prior schema, widening type conflicts to string."""
     col_names: list[str] = []
@@ -219,11 +230,13 @@ def rows_to_aligned_arrow_table(
     for col in col_names:
         fams: set[str] = set()
         has_float = False
+        has_int = False
         has_unsafe_int = False
         ex_is_uint64 = False
         has_negative_int = False
         max_dec_int = 0
         max_dec_scale = 0
+        ex_dec_scale: int | None = None
         if col in existing_field_map:
             ex_type = existing_field_map[col].type
             ex_fam = _arrow_type_family(ex_type)
@@ -231,11 +244,14 @@ def rows_to_aligned_arrow_table(
                 fams.add(ex_fam)
             if pa.types.is_floating(ex_type):
                 has_float = True
-            elif pa.types.is_int64(ex_type) or pa.types.is_uint64(ex_type):
-                has_unsafe_int = True
-                if pa.types.is_uint64(ex_type):
-                    ex_is_uint64 = True
+            elif pa.types.is_integer(ex_type):
+                has_int = True
+                if pa.types.is_int64(ex_type) or pa.types.is_uint64(ex_type):
+                    has_unsafe_int = True
+                    if pa.types.is_uint64(ex_type):
+                        ex_is_uint64 = True
             elif pa.types.is_decimal(ex_type):
+                ex_dec_scale = ex_type.scale
                 max_dec_int = max(max_dec_int, ex_type.precision - ex_type.scale)
                 max_dec_scale = max(max_dec_scale, ex_type.scale)
         for row in rows:
@@ -246,6 +262,7 @@ def rows_to_aligned_arrow_table(
                     has_float = True
                     fams.add("number")
                 elif vfam == "int":
+                    has_int = True
                     if isinstance(val, int) and abs(val) > _MAX_SAFE_FLOAT_INT:
                         has_unsafe_int = True
                     if isinstance(val, int) and not isinstance(val, bool) and val < 0:
@@ -271,6 +288,27 @@ def rows_to_aligned_arrow_table(
             or ("decimal" in fams and (max_dec_int + max_dec_scale) > 76)
         ):
             widen_to_string.add(col)
+        elif pk is not None and col == pk:
+            if has_float and has_int:
+                widen_to_string.add(col)
+            elif has_float:
+                float_strs = {_pk_str(r.get(col)) for r in rows if isinstance(r.get(col), float)}
+                if "0.0" in float_strs and "-0.0" in float_strs:
+                    widen_to_string.add(col)
+            elif "decimal" in fams:
+                dec_by_num: dict[Decimal, set[str]] = {}
+                scale_mismatch = False
+                for r in rows:
+                    dv = r.get(col)
+                    if isinstance(dv, Decimal) and dv.is_finite():
+                        if ex_dec_scale is not None:
+                            dexp = dv.as_tuple().exponent
+                            if isinstance(dexp, int) and max(0, -dexp) != ex_dec_scale:
+                                scale_mismatch = True
+                                break
+                        dec_by_num.setdefault(dv + Decimal(0), set()).add(_pk_str(dv))
+                if scale_mismatch or any(len(s) > 1 for s in dec_by_num.values()):
+                    widen_to_string.add(col)
 
     normalized_rows: list[dict[str, Any]] = []
     for row in rows:
@@ -410,7 +448,7 @@ def merge_arrow_tables(
     all_rows = list(merged.values())
     if not all_rows:
         return existing_table
-    return rows_to_aligned_arrow_table(all_rows, existing_schema=existing_schema)
+    return rows_to_aligned_arrow_table(all_rows, existing_schema=existing_schema, pk=pk)
 
 
 class ParquetDestination:

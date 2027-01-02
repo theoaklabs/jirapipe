@@ -116,21 +116,31 @@ def _clean_json_str(s: str) -> str:
     cleaned = s.replace("\x00", "")
     return _SURROGATE_RE.sub("\ufffd", cleaned)
 _ACCOUNT_ID_QS_RE = re.compile(
-    r"(account(?:id|%49d|%69d)(?:=|%3d|%253d)[ \t\u00a0]*)((?:(?!(?:%26|%2526))[^&\s])+)",
+    r"(account(?:id|%49d|%69d)(?:=|%3d|%253d)\s*)((?:(?!(?:%26|%2526))[^&\s])+)",
     re.IGNORECASE,
 )
-_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:)([^\]]+)(\])", re.IGNORECASE)
+_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:)([^\[\]]+)(\])", re.IGNORECASE)
 _PII_HASH_RE = re.compile(r"\Apii_[0-9a-f]{16}\Z")
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
 _MAX_SAFE_STR_INT_BITS = 14280
 
 
+def _str_or_bytes_clean(v: Any) -> str | None:
+    if isinstance(v, str):
+        return _clean_json_str(v)
+    if isinstance(v, (bytes, bytearray)):
+        return _clean_json_str(bytes(v).decode("utf-8", errors="ignore"))
+    return None
+
+
 def _safe_str(val: Any, _depth: int = 0) -> str:
     if isinstance(val, str):
         return val
     if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > _MAX_SAFE_STR_INT_BITS:
-        return f"<int:{val.bit_length()}bits>"
+        bl = val.bit_length()
+        digest = hashlib.sha256(val.to_bytes((bl + 8) // 8, "big", signed=True)).hexdigest()[:16]
+        return f"<int:{digest}:{bl}bits>"
     if _depth < 16:
         if isinstance(val, tuple):
             return "(" + ", ".join(_safe_str(x, _depth + 1) for x in val) + ("," if len(val) == 1 else "") + ")"
@@ -255,8 +265,7 @@ def _dict_has_clean(d: dict[str, Any], key: str) -> bool:
 
 
 def _is_adf_doc_dict(d: dict[str, Any]) -> bool:
-    raw_t = _dict_get_clean(d, "type")
-    return isinstance(raw_t, str) and _clean_json_str(raw_t) == "doc" and _dict_has_clean(d, "content")
+    return _str_or_bytes_clean(_dict_get_clean(d, "type")) == "doc" and _dict_has_clean(d, "content")
 
 
 def _contains_adf_doc(val: Any, _depth: int = 0, _max_depth: int = 64) -> bool:
@@ -286,10 +295,8 @@ def _redact_nested_pii(
         for k, v in val.items():
             ck = _clean_json_str(k) if isinstance(k, str) else k
             clean_dict[ck] = v
-        raw_type = _dict_get_clean(clean_dict, "type")
         is_mention = (
-            isinstance(raw_type, str)
-            and _clean_json_str(raw_type) == "mention"
+            _str_or_bytes_clean(_dict_get_clean(clean_dict, "type")) == "mention"
             and isinstance(_dict_get_clean(clean_dict, "attrs"), dict)
         )
         low_keys = {_key_to_clean_str(k).lower() for k in clean_dict.keys()}
@@ -596,7 +603,7 @@ def extract_adf_text(
             return
         if isinstance(cur, dict):
             raw_ntype = _dict_get_clean(cur, "type")
-            ntype = _clean_json_str(raw_ntype) if isinstance(raw_ntype, str) else raw_ntype
+            ntype = _str_or_bytes_clean(raw_ntype) or raw_ntype
             raw_attrs = _dict_get_clean(cur, "attrs")
             attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
             raw_text = _dict_get_clean(cur, "text")
@@ -773,7 +780,13 @@ def _normalize_customfield_raw(
             return f"{parent_str} - {child_str}"
         for key in ("value", "name", "displayName", "key", "id"):
             if key in value and value[key] is not None and not isinstance(value[key], (dict, list, tuple)):
-                cleaned = _strip_nul(_safe_str(value[key]))
+                raw_kv = value[key]
+                if isinstance(raw_kv, (bytes, bytearray)):
+                    if is_user_like and pii_salt:
+                        cleaned_b = _clean_json_str(_encode_bytes_for_json(bytes(raw_kv)))
+                        return _hash_pii(cleaned_b, pii_salt) if cleaned_b else cleaned_b
+                    return _bytes_to_clean_pii_str(bytes(raw_kv), pii_salt)
+                cleaned = _strip_nul(_safe_str(raw_kv))
                 if is_user_like and pii_salt and cleaned:
                     return _hash_pii(_safe_str(cleaned), pii_salt)
                 if pii_salt and cleaned and _has_account_id_param(_safe_str(cleaned)):
@@ -1339,6 +1352,8 @@ def transform_issue_batch(
             summary_out: Any = None
         elif isinstance(raw_summary, (bytes, bytearray)):
             summary_out = _bytes_to_clean_pii_str(bytes(raw_summary), active_salt)
+        elif isinstance(raw_summary, (dict, list, tuple)):
+            summary_out = _redact_nested_pii(raw_summary, active_salt) if active_salt else raw_summary
         else:
             s_clean = _strip_nul(raw_summary)
             summary_out = (

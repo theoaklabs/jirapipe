@@ -90,14 +90,22 @@ def _pg_json_dumps(val: Any, _depth: int = 0, _max_depth: int = 64) -> str:
         return json.dumps(str(val)) if val.is_finite() else "null"
     if isinstance(val, float):
         return json.dumps(val, allow_nan=False) if math.isfinite(val) else "null"
+    if isinstance(val, datetime):
+        return json.dumps(_normalize_utc(val).isoformat())
+    if isinstance(val, date):
+        return json.dumps(val.isoformat())
     if isinstance(val, (bytes, bytearray)):
         return json.dumps(_clean_json_str(_encode_bytes_for_text(bytes(val))), ensure_ascii=False)
     if isinstance(val, str):
         return json.dumps(_clean_json_str(val), ensure_ascii=False)
     if isinstance(val, dict):
+        exact_clean = {k for k in val.keys() if isinstance(k, str) and _clean_json_str(k) == k}
         cleaned: dict[str, Any] = {}
         for k, v in val.items():
-            cleaned[_clean_json_str(_safe_str(k))] = v
+            ck = _clean_json_str(_safe_str(k))
+            if ck in exact_clean and k != ck:
+                continue
+            cleaned[ck] = v
         parts = [
             f"{json.dumps(k, ensure_ascii=False)}:{_pg_json_dumps(cleaned[k], _depth=_depth + 1, _max_depth=_max_depth)}"
             for k in sorted(cleaned.keys())
@@ -269,7 +277,16 @@ TABLE_DEFINITIONS: dict[str, tuple[str, list[tuple[str, str]]]] = {
 
 
 def _normalize_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return (
+            datetime.min.replace(tzinfo=timezone.utc)
+            if dt.year == 1
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
 
 
 class PostgresDestination:
@@ -756,9 +773,9 @@ class PostgresDestination:
                                 val = _safe_json_dumps(aware.isoformat())
                             else:
                                 val = aware
-                    elif isinstance(val, float) and not math.isfinite(val):
+                    elif isinstance(val, float) and not math.isfinite(val) and pg_type not in _TEXT_PG_TYPES:
                         val = None
-                    elif isinstance(val, Decimal) and not val.is_finite():
+                    elif isinstance(val, Decimal) and not val.is_finite() and pg_type not in _TEXT_PG_TYPES:
                         val = None
                     elif pg_type in _numeric_pg_types and isinstance(val, bool):
                         val = None

@@ -79,7 +79,7 @@ def _has_disallowed_unicode_ctrl(s: str) -> bool:
         ord(ch) < 32
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
-        or ch in ("\u034f", "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
         or "\U000e0100" <= ch <= "\U000e01ef"
         for ch in s
@@ -541,13 +541,13 @@ def _build_client_transport_kwargs(transport: httpx.BaseTransport | None) -> dic
 
 def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     raw_in = site_url or ""
-    if _has_disallowed_unicode_ctrl(raw_in):
+    if _has_disallowed_unicode_ctrl(raw_in) or any(ch.isspace() and ch not in " \t\r\n" for ch in raw_in):
         raise ValueError("Jira site_url must not contain control characters.")
     raw = raw_in.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
         raise ValueError("Jira site_url must not be empty or contain whitespace.")
-    if any(ch in raw for ch in ("\\", "%", ";")):
-        raise ValueError("Jira site_url must not contain backslash, percent-encoding, or semicolon.")
+    if any(ch in raw for ch in ("\\", "%", ";", "?", "#")):
+        raise ValueError("Jira site_url must not contain backslash, percent-encoding, semicolon, query, or fragment.")
     try:
         parsed = urlparse(raw)
     except ValueError as exc:

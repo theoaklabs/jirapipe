@@ -279,7 +279,16 @@ STATE_SCHEMA = [
 
 
 def _normalize_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return (
+            datetime.min.replace(tzinfo=timezone.utc)
+            if dt.year == 1
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
