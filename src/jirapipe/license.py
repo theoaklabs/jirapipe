@@ -122,8 +122,9 @@ def _extract_host(site_url: str | None) -> str:
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
         or (ch.isspace() and ch not in " \t\r\n")
-        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2065", "\u2800", "\u3164", "\uffa0")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2024", "\u2065", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
+        or "\ufff0" <= ch <= "\ufff8"
         or "\U000e0000" <= ch <= "\U000e0fff"
         for ch in site_url
     ):

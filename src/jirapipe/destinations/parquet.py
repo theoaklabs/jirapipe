@@ -309,7 +309,7 @@ def rows_to_aligned_arrow_table(
                             if isinstance(dexp, int) and max(0, -dexp) != ex_dec_scale:
                                 scale_mismatch = True
                                 break
-                        dec_by_num.setdefault(dv + Decimal(0), set()).add(_pk_str(dv))
+                        dec_by_num.setdefault(_strip_trailing_zeros_exact(dv), set()).add(_pk_str(dv))
                 if scale_mismatch or any(len(s) > 1 for s in dec_by_num.values()):
                     widen_to_string.add(col)
 

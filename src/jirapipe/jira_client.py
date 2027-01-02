@@ -79,8 +79,9 @@ def _has_disallowed_unicode_ctrl(s: str) -> bool:
         ord(ch) < 32
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
-        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2065", "\u2800", "\u3164", "\uffa0")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2024", "\u2065", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
+        or "\ufff0" <= ch <= "\ufff8"
         or "\U000e0000" <= ch <= "\U000e0fff"
         for ch in s
     )
@@ -289,7 +290,11 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
             proxies[scheme] = url
     np_upper = os.environ.get("NO_PROXY") or ""
     np_lower = os.environ.get("no_proxy") or ""
-    raw_no_proxy = np_upper if np_upper.strip() else np_lower
+    np_upper_has_bad_ws = bool(np_upper) and (
+        _has_disallowed_unicode_ctrl(np_upper)
+        or any(ch.isspace() and ch not in " \t\r\n" for ch in np_upper)
+    )
+    raw_no_proxy = np_upper if (np_upper.strip() or np_upper_has_bad_ws) else np_lower
     no_proxy = [item.lower() for item in raw_no_proxy.split(",") if item.strip()]
     return proxies, no_proxy
 
@@ -1011,7 +1016,7 @@ class JiraClient:
                         if math.isfinite(delta) and delta > 0:
                             parsed_reset = delta
                 except ValueError:
-                    iso_cand = rs_clean[:-1] + "+00:00" if rs_clean.endswith("Z") else rs_clean
+                    iso_cand = rs_clean[:-1] + "+00:00" if rs_clean[-1:] in ("Z", "z") else rs_clean
                     try:
                         dt = datetime.fromisoformat(iso_cand)
                         if dt.tzinfo is None:
@@ -1019,7 +1024,7 @@ class JiraClient:
                         delta = (dt - datetime.now(timezone.utc)).total_seconds()
                         if math.isfinite(delta) and delta > 0:
                             parsed_reset = delta
-                    except ValueError:
+                    except (ValueError, OverflowError):
                         parsed_reset = None
                 if parsed_reset is not None:
                     return max(0.5, min(300.0, parsed_reset))

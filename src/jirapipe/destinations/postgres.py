@@ -26,6 +26,7 @@ _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _PG_STRICT_INT_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
 _PG_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
 _PG_REAL_MAX = 3.4028234663852886e38
+_PG_REAL_MIN_SUBNORMAL = float.fromhex("0x1p-149")
 _PG_NUMERIC_INT_MAX = 10**131072
 _PG_BIGINT_MIN = -(1 << 63)
 _PG_BIGINT_MAX = (1 << 63) - 1
@@ -798,7 +799,10 @@ class PostgresDestination:
                         val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES:
                         val = _clean_json_str(_safe_str(val))
-                    elif col == pk and not pg_type and isinstance(val, (bytes, bytearray, dict, list, tuple)):
+                    elif col == pk and not pg_type and (
+                        isinstance(val, (bytes, bytearray, dict, list, tuple))
+                        or (isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > 14280)
+                    ):
                         val = _pk_str(val)
                     elif pg_type and isinstance(val, (bytes, bytearray, list, dict, tuple)):
                         val = None
@@ -870,7 +874,12 @@ class PostgresDestination:
                         else:
                             try:
                                 fval = float(val)
-                                val = fval if (math.isfinite(fval) and abs(fval) <= _PG_REAL_MAX) else None
+                                in_subnormal = (fval == 0.0) or (abs(fval) >= _PG_REAL_MIN_SUBNORMAL)
+                                val = (
+                                    fval
+                                    if (math.isfinite(fval) and abs(fval) <= _PG_REAL_MAX and in_subnormal)
+                                    else None
+                                )
                             except OverflowError:
                                 val = None
                     elif pg_type == "DOUBLE PRECISION" and not isinstance(val, str):
@@ -904,7 +913,10 @@ class PostgresDestination:
                         else:
                             try:
                                 fval = float(s_val)
-                                in_rng = (abs(fval) <= _PG_REAL_MAX) if pg_type == "REAL" else True
+                                in_rng = (
+                                    abs(fval) <= _PG_REAL_MAX
+                                    and (fval == 0.0 or abs(fval) >= _PG_REAL_MIN_SUBNORMAL)
+                                ) if pg_type == "REAL" else True
                                 val = fval if (math.isfinite(fval) and in_rng) else None
                             except (ValueError, OverflowError):
                                 val = None

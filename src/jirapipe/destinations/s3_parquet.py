@@ -54,6 +54,14 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     """Parse s3://bucket/optional/prefix into (bucket, prefix_without_leading_or_trailing_slash)."""
     if not isinstance(s3_uri, str):
         raise ValueError("Invalid S3 URI. Expected format: s3://bucket/prefix")
+    if any(
+        ord(ch) < 32
+        or (0x7F <= ord(ch) <= 0x9F)
+        or (0xD800 <= ord(ch) <= 0xDFFF)
+        or (ch.isspace() and ch != " ")
+        for ch in s3_uri
+    ):
+        raise ValueError("Invalid S3 URI: control characters or non-space whitespace are not allowed.")
     raw = s3_uri.strip()
     if not raw or _has_unsafe_uri_char(raw, allow_space=False):
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected format: s3://bucket/prefix")
@@ -381,6 +389,10 @@ class S3ParquetDestination:
         info = self.fs.get_file_info(issues_prefix)
         if info.type != pafs.FileType.Directory:
             return
+        def _part_suffix(p: str) -> str:
+            idx = p.rfind("/project=")
+            return p[idx:] if idx != -1 else p
+
         selector = pafs.FileSelector(issues_prefix, recursive=True)
         for entry in self.fs.get_file_info(selector):
             if entry.type != pafs.FileType.File:
@@ -388,8 +400,11 @@ class S3ParquetDestination:
             rel_suffix = entry.path[len(issues_prefix):] if entry.path.startswith(issues_prefix) else entry.path
             if not rel_suffix.endswith("/part-00000.parquet") or "/project=" not in rel_suffix:
                 continue
+            entry_suffix = _part_suffix(entry.path)
             ids_to_remove = {
-                iid for iid, win_obj in winning_obj_by_id.items() if win_obj != entry.path
+                iid
+                for iid, win_obj in winning_obj_by_id.items()
+                if _part_suffix(win_obj) != entry_suffix
             }
             if not ids_to_remove:
                 continue
