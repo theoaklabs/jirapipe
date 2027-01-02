@@ -251,7 +251,7 @@ def test_cli17_m1_seg_next_q_backslash_and_scaling() -> None:
     timings: list[float] = []
     for k in (200, 400, 800, 1600):
         payload = (
-            "".join(f'{"\\" * (i % 6)}"http://u:p";' for i in range(k))
+            "".join((("\\" * (i % 6)) + '"http://u:p";') for i in range(k))
             + '"a@h.com"'
         )
         t0 = time.perf_counter()
