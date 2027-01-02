@@ -628,14 +628,14 @@ class SnowflakeDestination:
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
         if not (_SF_INT_MIN <= synced_issues <= _SF_INT_MAX):
-            raise ValueError(f"synced_issues {synced_issues} is out of NUMBER(38,0) range.")
+            raise ValueError(f"synced_issues {_safe_str(synced_issues)} is out of NUMBER(38,0) range.")
         since_days_val = meta.get("since_days")
         if since_days_val is None:
             since_days = None
         elif isinstance(since_days_val, bool) or not isinstance(since_days_val, int):
             raise ValueError("since_days metadata must be an integer.")
         elif not (_SF_INT_MIN <= since_days_val <= _SF_INT_MAX):
-            raise ValueError(f"since_days {since_days_val} is out of NUMBER(38,0) range.")
+            raise ValueError(f"since_days {_safe_str(since_days_val)} is out of NUMBER(38,0) range.")
         else:
             since_days = since_days_val
         clean_sk = _clean_json_str(_safe_str(source_key))
@@ -711,16 +711,26 @@ class SnowflakeDestination:
         insert_vals = ", ".join(f'S."{c.upper().replace(chr(34), chr(34) * 2)}"' for c in col_names)
         chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
 
+        def _is_nonempty_pk_val(v: Any) -> bool:
+            return v is not None and not isinstance(v, bool) and bool(_clean_json_str(_safe_str(v)).strip())
+
         def _get_ci(r: dict[str, Any], col: str) -> Any:
+            col_low = col.lower()
+            is_pk_col = col_low == pk.lower()
             if col in r:
                 v = r[col]
-                if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                if is_pk_col:
+                    if _is_nonempty_pk_val(v):
+                        return v
+                elif v is not None and (not isinstance(v, str) or v.strip() != ""):
                     return v
-            col_low = col.lower()
             fallback = r.get(col)
             for k, v in r.items():
                 if _safe_str(k).lower() == col_low:
-                    if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                    if is_pk_col:
+                        if _is_nonempty_pk_val(v):
+                            return v
+                    elif v is not None and (not isinstance(v, str) or v.strip() != ""):
                         return v
                     if fallback is None:
                         fallback = v

@@ -118,7 +118,11 @@ def _extract_host(site_url: str | None) -> str:
     if not isinstance(site_url, str):
         return ""
     if any(
-        ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+        ord(ch) < 32
+        or (0x7F <= ord(ch) <= 0x9F)
+        or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+        or ch in ("\u034f", "\u3164")
+        or "\ufe00" <= ch <= "\ufe0f"
         for ch in site_url
     ):
         return ""

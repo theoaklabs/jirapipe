@@ -214,15 +214,23 @@ def test_p14_l1_to_l10_core_proxy_license_audit(monkeypatch: pytest.MonkeyPatch)
 def test_p14_dest_m1_m2_m3_l1_l2(tmp_path: Path) -> None:
     huge = 10**5000
 
-    # P14-DEST-M1: since\x00_days collision rejected in Parquet and S3
+    # P14-DEST-M1 & DEST-16-L2: dirty-only since\x00_days rejected; clean since_days wins when paired
     pq_dest = ParquetDestination(str(tmp_path / "pq"))
     with pytest.raises(ValueError, match="since_days"):
         pq_dest.save_watermark(
             "src",
             datetime(2027, 1, 1, tzinfo=timezone.utc),
             1,
-            metadata={"since_days": 7, "since\x00_days": "evil"},
+            metadata={"since\x00_days": "evil"},
         )
+    pq_dest.save_watermark(
+        "src",
+        datetime(2027, 1, 1, tzinfo=timezone.utc),
+        1,
+        metadata={"since_days": 7, "since\x00_days": "evil"},
+    )
+    assert pq_dest.get_state_metadata("src")["since_days"] == 7
+
     s3_dest = S3ParquetDestination("s3://my-bucket/pfx", endpoint_url="https://example.com")
     s3_dest.fs = MagicMock()
     s3_dest._load_state = lambda: {}
@@ -231,8 +239,29 @@ def test_p14_dest_m1_m2_m3_l1_l2(tmp_path: Path) -> None:
             "src",
             datetime(2027, 1, 1, tzinfo=timezone.utc),
             1,
-            metadata={"since_days": 7, "since\x00_days": "evil"},
+            metadata={"since\x00_days": "evil"},
         )
+    saved_payload: list[bytes] = []
+
+    class _FakeOutStream:
+        def __enter__(self) -> "_FakeOutStream":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def write(self, data: bytes) -> int:
+            saved_payload.append(data)
+            return len(data)
+
+    s3_dest.fs.open_output_stream.return_value = _FakeOutStream()
+    s3_dest.save_watermark(
+        "src",
+        datetime(2027, 1, 1, tzinfo=timezone.utc),
+        1,
+        metadata={"since_days": 7, "since\x00_days": "evil"},
+    )
+    assert json.loads(saved_payload[0].decode("utf-8"))["src"]["since_days"] == 7
 
     # P14-DEST-M2 & L1: remaining str() sites handle huge ints and tuple-wrapped huge ints
     assert _extract_pk_ci({huge: "x", "ISSUE_ID": "1"}, "issue_id") == "1"

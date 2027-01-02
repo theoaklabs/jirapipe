@@ -74,7 +74,11 @@ _DEPRECATED_6TO4_RELAY_NET = ipaddress.IPv4Network("192.88.99.0/24")
 
 def _has_disallowed_unicode_ctrl(s: str) -> bool:
     return any(
-        ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+        ord(ch) < 32
+        or (0x7F <= ord(ch) <= 0x9F)
+        or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+        or ch in ("\u034f", "\u3164")
+        or "\ufe00" <= ch <= "\ufe0f"
         for ch in s
     )
 
@@ -302,6 +306,8 @@ def _is_valid_port(s: str) -> bool:
 def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
     rules: list[_NoProxyRule] = []
     for raw in raw_entries:
+        if _has_disallowed_unicode_ctrl(raw):
+            continue
         entry = raw.strip().lower()
         if not entry:
             continue
@@ -655,7 +661,7 @@ def _validate_api_path(path: str) -> str:
         or "@" in path
         or "#" in path
         or "\\" in path
-        or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in path)
+        or _has_disallowed_unicode_ctrl(path)
     ):
         raise JiraApiError(f"Refusing unsafe API path: {path!r}")
     path_only = path.split("?", 1)[0]
@@ -664,7 +670,7 @@ def _validate_api_path(path: str) -> str:
         raise JiraApiError(f"Refusing encoded path separator in API path: {path!r}")
     candidate = path_only
     for _ in range(10):
-        if "\\" in candidate or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in candidate):
+        if "\\" in candidate or _has_disallowed_unicode_ctrl(candidate):
             raise JiraApiError(f"Refusing unsafe decoded API path: {path!r}")
         for seg in candidate.split("/"):
             base_seg = seg.split(";", 1)[0]

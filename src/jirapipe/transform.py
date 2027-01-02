@@ -46,7 +46,7 @@ _USER_CONTAINER_KEYS = frozenset({
 })
 
 
-def _bounded_unquote(s: str, rounds: int = 4) -> str:
+def _bounded_unquote(s: str, rounds: int = 16) -> str:
     cur = s
     for _ in range(rounds):
         if "%" not in cur:
@@ -111,7 +111,8 @@ _ACCOUNT_ID_QS_RE = re.compile(
     r"(account(?:id|%49d|%69d)(?:=|%3d|%253d))((?:(?!(?:%26|%2526))[^&\s])+)",
     re.IGNORECASE,
 )
-_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:[ \t]*)([^\]\s]+)([ \t]*\])", re.IGNORECASE)
+_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:[ \t]*)([^\]\r\n]+?)([ \t]*\])", re.IGNORECASE)
+_PII_HASH_RE = re.compile(r"\Apii_[0-9a-f]{16}\Z")
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
 _MAX_SAFE_STR_INT_BITS = 14280
@@ -204,25 +205,25 @@ def _hash_pii(val: str | None, salt: str) -> str | None:
 
 
 def _redact_url_account_id(url: str, salt: str) -> str:
-    scrubbed = _ACCOUNT_ID_QS_RE.sub(
-        lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}",
-        url,
-    )
-    scrubbed = _WIKI_ACCOUNT_ID_RE.sub(
-        lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}{m.group(3)}",
-        scrubbed,
-    )
+    def _sub_qs(m: re.Match[str]) -> str:
+        val = m.group(2)
+        if _PII_HASH_RE.match(val):
+            return m.group(0)
+        return f"{m.group(1)}{_hash_pii(val, salt)}"
+
+    def _sub_wiki(m: re.Match[str]) -> str:
+        val = m.group(2)
+        if _PII_HASH_RE.match(val):
+            return m.group(0)
+        return f"{m.group(1)}{_hash_pii(val, salt)}{m.group(3)}"
+
+    scrubbed = _ACCOUNT_ID_QS_RE.sub(_sub_qs, url)
+    scrubbed = _WIKI_ACCOUNT_ID_RE.sub(_sub_wiki, scrubbed)
     if "%" in scrubbed:
         decoded = _bounded_unquote(scrubbed)
         if decoded != scrubbed and (_ACCOUNT_ID_QS_RE.search(decoded) or _WIKI_ACCOUNT_ID_RE.search(decoded)):
-            scrubbed = _ACCOUNT_ID_QS_RE.sub(
-                lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}",
-                decoded,
-            )
-            scrubbed = _WIKI_ACCOUNT_ID_RE.sub(
-                lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}{m.group(3)}",
-                scrubbed,
-            )
+            scrubbed = _ACCOUNT_ID_QS_RE.sub(_sub_qs, decoded)
+            scrubbed = _WIKI_ACCOUNT_ID_RE.sub(_sub_wiki, scrubbed)
     return scrubbed
 
 
@@ -319,7 +320,7 @@ def _redact_nested_pii(
                                     salt,
                                     _depth=_depth + 1,
                                     _max_depth=_max_depth,
-                                    _in_user_context=(_in_user_context or (ak_low in _USER_CONTAINER_KEYS)),
+                                    _in_user_context=True,
                                 )
                             )
                             for item in av
@@ -334,7 +335,13 @@ def _redact_nested_pii(
                                 else (
                                     _bytes_to_clean_pii_str(bytes(uv), salt)
                                     if isinstance(uv, (bytes, bytearray))
-                                    else _redact_nested_pii(uv, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                                    else _redact_nested_pii(
+                                        uv,
+                                        salt,
+                                        _depth=_depth + 1,
+                                        _max_depth=_max_depth,
+                                        _in_user_context=True,
+                                    )
                                 )
                             )
                             for uk, uv in av.items()
@@ -345,7 +352,7 @@ def _redact_nested_pii(
                             salt,
                             _depth=_depth + 1,
                             _max_depth=_max_depth,
-                            _in_user_context=(_in_user_context or (ak_low in _USER_CONTAINER_KEYS)),
+                            _in_user_context=True,
                         )
                 out[k] = out_attrs
             elif (
@@ -384,14 +391,13 @@ def _redact_nested_pii(
                 ]
             elif (
                 low_k == "self"
-                and isinstance(v, (str, bytes, bytearray))
-                and _has_account_id_param(
-                    self_str := (
-                        _clean_json_str(v)
-                        if isinstance(v, str)
-                        else _bytes_to_clean_pii_str(bytes(v), salt)
-                    )
-                )
+                and isinstance(v, (bytes, bytearray))
+            ):
+                out[k] = _bytes_to_clean_pii_str(bytes(v), salt)
+            elif (
+                low_k == "self"
+                and isinstance(v, str)
+                and _has_account_id_param(self_str := _clean_json_str(v))
             ):
                 out[k] = _redact_url_account_id(self_str, salt)
             elif low_k == "avatarurls" and isinstance(v, dict):
@@ -402,7 +408,13 @@ def _redact_nested_pii(
                         else (
                             _bytes_to_clean_pii_str(bytes(av), salt)
                             if isinstance(av, (bytes, bytearray))
-                            else _redact_nested_pii(av, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                            else _redact_nested_pii(
+                                av,
+                                salt,
+                                _depth=_depth + 1,
+                                _max_depth=_max_depth,
+                                _in_user_context=True,
+                            )
                         )
                     )
                     for ak, av in v.items()
@@ -558,7 +570,7 @@ def extract_adf_text(
             return _redact_url_account_id(cleaned, pii_salt)
         return cleaned
     if not isinstance(node, (dict, list, tuple)):
-        cleaned_fb = _clean_json_str(str(node))
+        cleaned_fb = _clean_json_str(_safe_str(node))
         if pii_salt and _has_account_id_param(cleaned_fb):
             return _redact_url_account_id(cleaned_fb, pii_salt)
         return cleaned_fb
@@ -753,7 +765,7 @@ def _normalize_customfield_raw(
                 pii_salt,
                 _depth=_depth + 1,
                 _max_depth=_max_depth,
-                _in_user_context=is_user_field,
+                _in_user_context=is_user_like,
             )
             if pii_salt
             else value
@@ -1279,13 +1291,13 @@ def transform_issue_batch(
         reporter_name = _strip_nul(reporter.get("displayName"))
         if active_salt:
             if assignee_id is not None:
-                assignee_id = _hash_pii(str(assignee_id), active_salt)
+                assignee_id = _hash_pii(_safe_str(assignee_id), active_salt)
             if assignee_name is not None:
-                assignee_name = _hash_pii(str(assignee_name), active_salt)
+                assignee_name = _hash_pii(_safe_str(assignee_name), active_salt)
             if reporter_id is not None:
-                reporter_id = _hash_pii(str(reporter_id), active_salt)
+                reporter_id = _hash_pii(_safe_str(reporter_id), active_salt)
             if reporter_name is not None:
-                reporter_name = _hash_pii(str(reporter_name), active_salt)
+                reporter_name = _hash_pii(_safe_str(reporter_name), active_salt)
 
         due_date_raw = fields.get("duedate")
         due_date_out: str | None = None

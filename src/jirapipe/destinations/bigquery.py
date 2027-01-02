@@ -295,18 +295,37 @@ def _escape_bq_ident(name: str) -> str:
     return name.replace("\\", "\\\\").replace("`", "\\`")
 
 
-def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaField]) -> dict[str, Any]:
+def _is_nonempty_pk_val(v: Any) -> bool:
+    return v is not None and not isinstance(v, bool) and bool(_clean_json_str(_safe_str(v)).strip())
+
+
+def _serialize_bq_row(
+    row: dict[str, Any],
+    schema_fields: list[bigquery.SchemaField],
+    *,
+    pk: str | None = None,
+) -> dict[str, Any]:
     lower_row: dict[str, Any] = {}
     lower_nonempty_row: dict[str, Any] = {}
+    lower_nonempty_pk: dict[str, Any] = {}
+    pk_low = pk.lower() if pk is not None else None
     for k, v in row.items():
         kl = _safe_str(k).lower()
-        lower_row[kl] = v
+        lower_row.setdefault(kl, v)
         if v is not None and (not isinstance(v, str) or v.strip() != ""):
-            lower_nonempty_row[kl] = v
+            lower_nonempty_row.setdefault(kl, v)
+        if pk_low is not None and kl == pk_low and _is_nonempty_pk_val(v):
+            lower_nonempty_pk.setdefault(kl, v)
     out: dict[str, Any] = {}
     for sf in schema_fields:
         sf_low = sf.name.lower()
-        if sf.name in row:
+        is_pk_col = pk_low is not None and sf_low == pk_low
+        if is_pk_col:
+            if sf.name in row and _is_nonempty_pk_val(row[sf.name]):
+                val = row[sf.name]
+            else:
+                val = lower_nonempty_pk.get(sf_low, lower_row.get(sf_low))
+        elif sf.name in row:
             val = row[sf.name]
             if (val is None or (isinstance(val, str) and val.strip() == "")) and sf_low in lower_nonempty_row:
                 val = lower_nonempty_row[sf_low]
@@ -615,14 +634,14 @@ class BigQueryDestination:
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
         if not (_BQ_INT64_MIN <= synced_issues <= _BQ_INT64_MAX):
-            raise ValueError(f"synced_issues {synced_issues} is out of INT64 range.")
+            raise ValueError(f"synced_issues {_safe_str(synced_issues)} is out of INT64 range.")
         since_days_val = meta.get("since_days")
         if since_days_val is None:
             since_days = None
         elif isinstance(since_days_val, bool) or not isinstance(since_days_val, int):
             raise ValueError("since_days metadata must be an integer.")
         elif not (_BQ_INT64_MIN <= since_days_val <= _BQ_INT64_MAX):
-            raise ValueError(f"since_days {since_days_val} is out of INT64 range.")
+            raise ValueError(f"since_days {_safe_str(since_days_val)} is out of INT64 range.")
         else:
             since_days = since_days_val
         clean_sk = _clean_json_str(_safe_str(source_key))
@@ -686,7 +705,7 @@ class BigQueryDestination:
             )
             for idx in range(0, len(deduped_rows), self.load_chunk_size):
                 chunk = deduped_rows[idx : idx + self.load_chunk_size]
-                payload = [_serialize_bq_row(r, schema_fields) for r in chunk]
+                payload = [_serialize_bq_row(r, schema_fields, pk=pk) for r in chunk]
                 self._load_json(payload, staging_id, job_config=job_cfg).result()
 
             cols = [sf.name for sf in schema_fields]

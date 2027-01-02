@@ -488,14 +488,14 @@ class PostgresDestination:
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
         if not (_PG_BIGINT_MIN <= synced_issues <= _PG_BIGINT_MAX):
-            raise ValueError(f"synced_issues {synced_issues} is out of BIGINT range.")
+            raise ValueError(f"synced_issues {_safe_str(synced_issues)} is out of BIGINT range.")
         since_days_val = meta.get("since_days")
         if since_days_val is None:
             since_days = None
         elif isinstance(since_days_val, bool) or not isinstance(since_days_val, int):
             raise ValueError("since_days metadata must be an integer.")
         elif not (_PG_BIGINT_MIN <= since_days_val <= _PG_BIGINT_MAX):
-            raise ValueError(f"since_days {since_days_val} is out of BIGINT range.")
+            raise ValueError(f"since_days {_safe_str(since_days_val)} is out of BIGINT range.")
         else:
             since_days = since_days_val
         raw_site_host = meta.get("site_host")
@@ -857,6 +857,8 @@ class PostgresDestination:
                     elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, int) and not isinstance(val, bool):
                         if val.bit_length() >= 435412 and abs(val) >= _PG_NUMERIC_INT_MAX:
                             val = None
+                        elif val.bit_length() > 14280:
+                            val = Decimal(val)
                     elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, float):
                         if math.isfinite(val):
                             dval = Decimal(str(val))

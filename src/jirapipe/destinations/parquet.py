@@ -520,13 +520,13 @@ class ParquetDestination:
                 clean_k = _clean_json_str(_safe_str(k))
                 if not clean_k or clean_k in {"watermark_utc", "updated_at", "last_run_issues"}:
                     continue
+                if clean_k in exact_clean_keys and k != clean_k:
+                    continue
                 if clean_k == "since_days" and v is not None:
                     if isinstance(v, bool) or not isinstance(v, int):
                         raise ValueError("since_days metadata must be an integer.")
                     if not (_INT64_MIN <= v <= _INT64_MAX):
                         raise ValueError(f"since_days {_safe_str(v)} is out of INT64 range.")
-                if clean_k in exact_clean_keys and k != clean_k:
-                    continue
                 entry[clean_k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))
