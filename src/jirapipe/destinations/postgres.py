@@ -738,19 +738,30 @@ class PostgresDestination:
         non_pk = [c for c in columns if c != pk]
         col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
         placeholders = sql.SQL(", ").join(sql.Placeholder() for _ in columns)
-        update_assignments = sql.SQL(", ").join(
-            sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in non_pk
-        )
-        stmt = sql.SQL(
-            "INSERT INTO {}.{} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}"
-        ).format(
-            sql.Identifier(self.schema),
-            sql.Identifier(table_name),
-            col_idents,
-            placeholders,
-            sql.Identifier(pk),
-            update_assignments,
-        )
+        if non_pk:
+            update_assignments = sql.SQL(", ").join(
+                sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in non_pk
+            )
+            stmt = sql.SQL(
+                "INSERT INTO {}.{} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}"
+            ).format(
+                sql.Identifier(self.schema),
+                sql.Identifier(table_name),
+                col_idents,
+                placeholders,
+                sql.Identifier(pk),
+                update_assignments,
+            )
+        else:
+            stmt = sql.SQL(
+                "INSERT INTO {}.{} ({}) VALUES ({}) ON CONFLICT ({}) DO NOTHING"
+            ).format(
+                sql.Identifier(self.schema),
+                sql.Identifier(table_name),
+                col_idents,
+                placeholders,
+                sql.Identifier(pk),
+            )
 
         _numeric_pg_types = frozenset({"SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION", "NUMERIC", "DECIMAL"})
         values = []
@@ -787,6 +798,8 @@ class PostgresDestination:
                         val = _encode_bytes_for_text(bytes(val))
                     elif pg_type in _TEXT_PG_TYPES:
                         val = _clean_json_str(_safe_str(val))
+                    elif col == pk and not pg_type and isinstance(val, (bytes, bytearray, dict, list, tuple)):
+                        val = _pk_str(val)
                     elif pg_type and isinstance(val, (bytes, bytearray, list, dict, tuple)):
                         val = None
                     elif pg_type in {"SMALLINT", "INTEGER", "BIGINT"} and isinstance(val, (float, Decimal)):

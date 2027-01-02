@@ -247,12 +247,15 @@ def verify_license_key(
     if not expires_raw:
         raise LicenseError("License payload is missing expires_at.")
     try:
-        expires_dt = datetime.fromisoformat(str(expires_raw).replace("Z", "+00:00"))
+        exp_str = str(expires_raw)
+        if exp_str[-1:] in ("Z", "z"):
+            exp_str = exp_str[:-1] + "+00:00"
+        expires_dt = datetime.fromisoformat(exp_str)
         if expires_dt.tzinfo is None:
             expires_dt = expires_dt.replace(tzinfo=timezone.utc)
         else:
             expires_dt = expires_dt.astimezone(timezone.utc)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise LicenseError(f"Invalid expires_at timestamp '{expires_raw}'.") from exc
 
     if now is None:
@@ -260,7 +263,14 @@ def verify_license_key(
     elif now.tzinfo is None:
         check_now = now.replace(tzinfo=timezone.utc)
     else:
-        check_now = now.astimezone(timezone.utc)
+        try:
+            check_now = now.astimezone(timezone.utc)
+        except OverflowError:
+            check_now = (
+                datetime.min.replace(tzinfo=timezone.utc)
+                if now.year == 1
+                else datetime.max.replace(tzinfo=timezone.utc)
+            )
 
     if check_now > expires_dt:
         raise LicenseError(f"License key expired on {expires_dt.isoformat()}.")

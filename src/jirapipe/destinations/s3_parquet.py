@@ -129,6 +129,14 @@ class S3ParquetDestination:
             if region:
                 fs_kwargs["region"] = region
             if endpoint_url:
+                if any(
+                    ord(ch) < 32
+                    or (0x7F <= ord(ch) <= 0x9F)
+                    or (0xD800 <= ord(ch) <= 0xDFFF)
+                    or (ch.isspace() and ch not in " \t")
+                    for ch in endpoint_url
+                ):
+                    raise ValueError("S3 endpoint_url must not contain whitespace or control characters.")
                 ep = endpoint_url.strip()
                 if _has_unsafe_uri_char(ep, allow_space=False):
                     raise ValueError("S3 endpoint_url must not contain whitespace or control characters.")

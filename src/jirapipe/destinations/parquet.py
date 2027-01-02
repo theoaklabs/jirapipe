@@ -301,8 +301,11 @@ def rows_to_aligned_arrow_table(
                 for r in rows:
                     dv = r.get(col)
                     if isinstance(dv, Decimal) and dv.is_finite():
+                        dexp = dv.as_tuple().exponent
+                        if (dv.is_zero() and dv.is_signed()) or (isinstance(dexp, int) and dexp > 0):
+                            scale_mismatch = True
+                            break
                         if ex_dec_scale is not None:
-                            dexp = dv.as_tuple().exponent
                             if isinstance(dexp, int) and max(0, -dexp) != ex_dec_scale:
                                 scale_mismatch = True
                                 break

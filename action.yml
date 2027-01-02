@@ -288,7 +288,7 @@ runs:
           fi
           NEED_RUNNER_TEMP="false"
           if [ -n "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_ABS}" != "/" ] && [ "${RUNNER_TEMP_ABS}" != "/tmp" ] && [ "${RUNNER_TEMP_ABS}" != "/var/tmp" ] && [[ "${RUNNER_TEMP_ABS}" != *:* ]]; then
-            if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -Eq -- '"type"[[:space:]]*:[[:space:]]*"external_account"' "${CRED_ABS}" 2>/dev/null; then
+            if grep -Eq -- '"type"[[:space:]]*:[[:space:]]*"external_account"' "${CRED_ABS}" 2>/dev/null; then
               NEED_RUNNER_TEMP="true"
             fi
           fi

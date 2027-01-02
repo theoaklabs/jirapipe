@@ -258,10 +258,12 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
         ("https_proxy", "https"),
     ):
         raw = os.environ.get(key)
-        if not raw or not raw.strip():
+        if not raw:
             continue
         if _has_disallowed_unicode_ctrl(raw) or any(ch.isspace() and ch not in " \t\r\n" for ch in raw):
             raise ValueError(f"Invalid proxy URL configured in {key}: contains control characters.")
+        if not raw.strip():
+            continue
         url = raw.strip()
         if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in url):
             raise ValueError(f"Invalid proxy URL configured in {key}: contains whitespace or control characters.")

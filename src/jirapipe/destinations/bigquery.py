@@ -726,9 +726,12 @@ class BigQueryDestination:
             insert_cols = ", ".join(f"`{_escape_bq_ident(c)}`" for c in cols)
             insert_vals = ", ".join(f"S.`{_escape_bq_ident(c)}`" for c in cols)
             pk_esc = _escape_bq_ident(pk)
+            matched_clause = (
+                f"WHEN MATCHED THEN UPDATE SET {update_clause} " if non_pk else ""
+            )
             merge_sql = (
                 f"MERGE `{target_id}` T USING `{staging_id}` S ON T.`{pk_esc}` = S.`{pk_esc}` "
-                f"WHEN MATCHED THEN UPDATE SET {update_clause} "
+                f"{matched_clause}"
                 f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
             )
             self._query(merge_sql).result()

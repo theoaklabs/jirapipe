@@ -21,13 +21,14 @@ from jirapipe.jira_client import JiraClient
 from jirapipe.license import LicenseError, verify_license_key
 from jirapipe.pipeline import run_sync
 
-_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)\s*=\s*")
+_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|db_?password|bearer|api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)\s*=\s*")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
-_PARAM_ASSIGN_START_RE = re.compile(r"""(?:(?:"[A-Za-z0-9_.-]{1,64}")|(?:'[A-Za-z0-9_.-]{1,64}')|(?:[A-Za-z0-9_.-]{1,64}))[ \t]{0,8}=""")
+_COMMA_KV_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=")
+_PARAM_ASSIGN_START_RE = re.compile(r"""(?:(?:"[A-Za-z0-9_.-]{1,64}")|(?:'[A-Za-z0-9_.-]{1,64}')|(?:\\+"[A-Za-z0-9_.-]{1,64}\\+")|(?:\\+'[A-Za-z0-9_.-]{1,64}\\+')|(?:[A-Za-z0-9_.-]{1,64}))[ \t]{0,8}=""")
 _PARAM_AUTH_HEADER_RE = re.compile(
-    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|(?:\r?\n|\\{1,2}r\\{1,2}n|\\{1,2}n)[ \t]*|\\*["'](?:(?=[^\r\n,}\]\s])|[ \t]+(?=(?:"[A-Za-z0-9_.-]{1,64}"|'[A-Za-z0-9_.-]{1,64}'|["']?[A-Za-z0-9_.-]{1,64})[ \t]{0,8}=)|(?:\r?\n[ \t]*){1,4}(?=(?:"[A-Za-z0-9_.-]{1,64}"|'[A-Za-z0-9_.-]{1,64}'|["']?[A-Za-z0-9_.-]{1,64})[ \t]{0,8}=))))"""
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|(?:\r?\n|\\{1,4}r\\{1,4}n|\\{1,4}n)(?:\\{1,4}t|[ \t])*|\\*["'](?:(?=[^\r\n,}\]\s])|[ \t]+(?=(?:"[A-Za-z0-9_.-]{1,64}"|'[A-Za-z0-9_.-]{1,64}'|\\+"[A-Za-z0-9_.-]{1,64}\\+"|\\+'[A-Za-z0-9_.-]{1,64}\\+'|["']?[A-Za-z0-9_.-]{1,64})[ \t]{0,8}=)|(?:\r?\n[ \t]*){1,4}(?=(?:"[A-Za-z0-9_.-]{1,64}"|'[A-Za-z0-9_.-]{1,64}'|\\+"[A-Za-z0-9_.-]{1,64}\\+"|\\+'[A-Za-z0-9_.-]{1,64}\\+'|["']?[A-Za-z0-9_.-]{1,64})[ \t]{0,8}=))))"""
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
@@ -37,21 +38,21 @@ _AUTH_HEADER_TOKEN_RE = re.compile(
       | ((?:Token|ApiKey)(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*(?:\r?\n[ \t]*){0,2})(?:\\*["'])?)([A-Za-z0-9._~+/=%:;!*$@-]{8,})
     )"""
 )
-_JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
+_JSON_PASSWORD_RE = re.compile(r'("(?:password|db_?password|bearer|api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
 _SINGLE_QUOTED_PASSWORD_RE = re.compile(
-    r"('(?:password|bearer|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
+    r"('(?:password|db_?password|bearer|api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
     re.IGNORECASE,
 )
 _NUMERIC_PASSWORD_RE = re.compile(
-    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
+    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|db_?password|bearer|api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
     re.IGNORECASE,
 )
-_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
+_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|db_?password|bearer|api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*|[ \t]*(?:-[ \t]+)?(?:["']?(?:api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|db_?password|bearer)["']?)[ \t]*:[ \t]*|[ \t]*(?:(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T\S+[ \t]+(?:[A-Z]+[ \t]+)?)|(?:-[ \t]+))?(?:["']?(?:api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_KEY_RE = re.compile(
-    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
+    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|db_?password|bearer|api[_-]?key|api[_-]?token|api[_-]?secret|oauth[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|x[-_]api[-_]key|token|secret)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
 )
 
 
@@ -167,6 +168,12 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             pos = i
             continue
         ch = text[i]
+        if ch in "|>":
+            while i < n and text[i] not in ",}]":
+                i += 1
+            out.append("***")
+            pos = i
+            continue
         if ch == '"':
             i += 1
             while i < n:
@@ -256,7 +263,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
     return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S*)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
 _YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t]+|(?=[,}\]{\[\"']|$))|&[ \t]*(?=[{\[\"'|>]))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$))|&[ \t\r\n]*(?=[{\[\"'|>]))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$))|&[ \t\r\n]*(?=[#{\[\"'|>])|&[ \t\r\n]+(?=[^\s,}\]&]))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -298,6 +305,15 @@ def _redact_param_auth_headers(text: str) -> str:
         else:
             open_q = ""
             open_bs = 0
+
+        if (
+            not val_q
+            and sep
+            and sep.lstrip("\\")[:1] in ('"', "'")
+            and not _PARAM_ASSIGN_START_RE.match(text, m.end())
+        ):
+            pos = m.end()
+            continue
 
         if (
             open_q == ""
@@ -510,6 +526,11 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
     ats = ats_rev[::-1]
     at_delims = delims_rev[::-1]
     if len(ats) == 1:
+        slash = text.find("/", colon + 1, ats[0])
+        if slash != -1 and _looks_like_real_host(text[auth_start:slash]):
+            post_seg = text[ats[0] + 1 : at_delims[0]].rstrip(")>],;\"'\\}")
+            if any(c in "?#" for c in text[slash : ats[0]]) or not _looks_like_real_host(post_seg):
+                return None
         return (colon + 1, ats[0]) if colon + 1 < ats[0] else None
 
     # Track whether a ?, #, or / precedes each '@' after the first '@'
@@ -866,6 +887,24 @@ def _redact_uri_passwords(text: str) -> str:
                                     saw_qcolon_la = True
                                     break
                                 if la + 1 < n and text[la + 1] == "," and not saw_at_la:
+                                    pk = la + 2
+                                    while pk < la_limit and text[pk] in " \t":
+                                        pk += 1
+                                    if (
+                                        text[pk : pk + 7].lower() == "mailto:"
+                                        or _COMMA_KV_RE.match(text, pk) is not None
+                                    ):
+                                        saw_sep_la = True
+                                        break
+                                    sc_end = text.find("://", pk, min(la_limit, pk + 32))
+                                    if (
+                                        sc_end > pk
+                                        and text[pk].isascii()
+                                        and text[pk].isalpha()
+                                        and all(c.isalnum() or c in "+.-" for c in text[pk:sc_end])
+                                    ):
+                                        saw_sep_la = True
+                                        break
                                     la += 1
                                     continue
                                 next_q = la
@@ -933,7 +972,8 @@ def _redact_uri_passwords(text: str) -> str:
                                     c_la == "="
                                     and not saw_at
                                     and la > ws_start
-                                    and all(c.isalnum() or c in "_.-" for c in text[ws_start:la])
+                                    and bool(key_part := text[ws_start:la].rstrip(" \t"))
+                                    and all(c.isalnum() or c in "_.-" for c in key_part)
                                 ):
                                     saw_sep_la = True
                                     break
@@ -1076,7 +1116,20 @@ def _redact_yaml_passwords(text: str) -> str:
             val_no_comment = val
         # Empty inline value (including comment-only or standalone tag/anchor): redact next-line scalar(s)
         val_untagged = _strip_yaml_tag_anchor(val_no_comment.lstrip(" \t"))
-        if not val_no_comment.strip() or not val_untagged.strip():
+        bare_amp_nonmap = False
+        if val_no_comment.strip() == "&" and i + 1 < len(lines):
+            for peek in lines[i + 1 :]:
+                if not peek.strip():
+                    continue
+                pk_s = peek.rstrip("\r\n")
+                pk_indent = len(pk_s) - len(pk_s.lstrip(" \t"))
+                pk_trim = pk_s.lstrip(" \t")
+                if pk_trim.startswith("#"):
+                    continue
+                if pk_indent > base_indent and not re.match(r"^[A-Za-z0-9_.-]+[ \t]*:(?:[ \t]|$)", pk_trim):
+                    bare_amp_nonmap = True
+                break
+        if not val_no_comment.strip() or not val_untagged.strip() or bare_amp_nonmap:
             is_list_item_key = prefix.lstrip(" \t").startswith("- ")
             if not val_no_comment.strip():
                 out.append(line)

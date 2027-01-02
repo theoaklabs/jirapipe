@@ -756,12 +756,15 @@ class SnowflakeDestination:
             insert_sql = f"INSERT INTO {stg_fq} ({col_list}) VALUES ({placeholders})"
             for idx in range(0, len(values), chunk_size):
                 cur.executemany(insert_sql, values[idx : idx + chunk_size])
+            matched_clause = (
+                f"WHEN MATCHED THEN UPDATE SET {update_set}" if non_pk else ""
+            )
             cur.execute(
                 f"""
                 MERGE INTO {self._fq(table_name)} AS T
                 USING {stg_fq} AS S
                 ON T."{pk_up}" = S."{pk_up}"
-                WHEN MATCHED THEN UPDATE SET {update_set}
+                {matched_clause}
                 WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({insert_vals})
                 """
             )

@@ -119,6 +119,7 @@ _ACCOUNT_ID_QS_RE = re.compile(
     r"(account(?:id|%49d|%69d)(?:=|%3d|%253d)\s*)((?:(?!(?:%26|%2526))[^&\s])+)",
     re.IGNORECASE,
 )
+_WIKI_OPEN_RE = re.compile(r"\[~accountid:", re.IGNORECASE | re.ASCII)
 _WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:)([^\[\]]+)(\])", re.IGNORECASE)
 _PII_HASH_RE = re.compile(r"\Apii_[0-9a-f]{16}\Z")
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
@@ -224,30 +225,34 @@ def _hash_pii(val: str | None, salt: str) -> str | None:
 
 
 def _redact_wiki_account_ids(text: str, salt: str) -> str:
-    """Strictly O(n) single-pass scanner for [~accountid:...] including nested/unclosed openings."""
-    low = text.lower()
-    marker = "[~accountid:"
-    mlen = len(marker)
-    if marker not in low:
+    """Strictly O(n) single-pass scanner for [~accountid:...] using ASCII-CI regex (immune to U+0130 shift)."""
+    first_m = _WIKI_OPEN_RE.search(text)
+    if first_m is None:
         return text
     out: list[str] = []
     pos = 0
     n = len(text)
     cached_close = -2
-    pending_open: int | None = None
+    pending_open: int | None = first_m.start()
+    mlen = len("[~accountid:")
     while pos < n:
-        idx = pending_open if pending_open is not None else low.find(marker, pos)
-        pending_open = None
-        if idx == -1:
-            out.append(text[pos:])
-            break
+        if pending_open is not None:
+            idx = pending_open
+            pending_open = None
+        else:
+            om = _WIKI_OPEN_RE.search(text, pos)
+            if om is None:
+                out.append(text[pos:])
+                break
+            idx = om.start()
         body_start = idx + mlen
         if cached_close == -2 or (cached_close != -1 and cached_close < body_start):
             cached_close = text.find("]", body_start)
         if cached_close == -1:
             out.append(text[pos:])
             break
-        next_open = low.find(marker, body_start)
+        next_m = _WIKI_OPEN_RE.search(text, body_start)
+        next_open = next_m.start() if next_m is not None else -1
         if next_open != -1 and next_open < cached_close:
             body_end = next_open
             is_nested = True
@@ -285,7 +290,7 @@ def _redact_url_account_id(url: str, salt: str) -> str:
     if "%" in scrubbed:
         decoded = _bounded_unquote(scrubbed)
         if decoded != scrubbed and (
-            _ACCOUNT_ID_QS_RE.search(decoded) or "[~accountid:" in decoded.lower()
+            _ACCOUNT_ID_QS_RE.search(decoded) or _WIKI_OPEN_RE.search(decoded)
         ):
             scrubbed = _ACCOUNT_ID_QS_RE.sub(_sub_qs, decoded)
             scrubbed = _redact_wiki_account_ids(scrubbed, salt)
@@ -333,14 +338,17 @@ def _redact_nested_pii(
     if _depth > _max_depth:
         return "[redacted-depth-limit]"
     if isinstance(val, dict):
+        is_mention = (
+            any(_key_to_clean_str(k) == "type" and _str_or_bytes_clean(v) == "mention" for k, v in val.items())
+            and any(_key_to_clean_str(k) == "attrs" and isinstance(v, dict) for k, v in val.items())
+        )
+        exact_clean_keys = {k for k in val.keys() if isinstance(k, str) and _clean_json_str(k) == k}
         clean_dict: dict[Any, Any] = {}
         for k, v in val.items():
             ck = _clean_json_str(k) if isinstance(k, str) else k
+            if isinstance(k, str) and ck in exact_clean_keys and k != ck:
+                continue
             clean_dict[ck] = v
-        is_mention = (
-            _str_or_bytes_clean(_dict_get_clean(clean_dict, "type")) == "mention"
-            and isinstance(_dict_get_clean(clean_dict, "attrs"), dict)
-        )
         low_keys = {_key_to_clean_str(k).lower() for k in clean_dict.keys()}
         dict_is_user_like = (
             _in_user_context
@@ -606,7 +614,7 @@ def parse_jira_timestamp(raw: Any) -> datetime | None:
     s = raw.strip()
     if not s:
         return None
-    if s.endswith("Z"):
+    if s[-1:] in ("Z", "z"):
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
@@ -690,6 +698,8 @@ def extract_adf_text(
                 if status_txt:
                     if isinstance(status_txt, (bytes, bytearray)):
                         parts.append(_bytes_to_clean_pii_str(bytes(status_txt), pii_salt))
+                    elif pii_salt and isinstance(status_txt, (dict, list, tuple)):
+                        parts.append(_clean_json_str(_safe_str(_redact_nested_pii(status_txt, pii_salt))))
                     else:
                         parts.append(_clean_json_str(_safe_str(status_txt)))
             elif ntype == "emoji":
@@ -697,6 +707,8 @@ def extract_adf_text(
                 if emoji_txt:
                     if isinstance(emoji_txt, (bytes, bytearray)):
                         parts.append(_bytes_to_clean_pii_str(bytes(emoji_txt), pii_salt))
+                    elif pii_salt and isinstance(emoji_txt, (dict, list, tuple)):
+                        parts.append(_clean_json_str(_safe_str(_redact_nested_pii(emoji_txt, pii_salt))))
                     else:
                         parts.append(_clean_json_str(_safe_str(emoji_txt)))
             elif ntype == "date":
@@ -1428,13 +1440,15 @@ def transform_issue_batch(
             summary_out = _sanitize_json_value(
                 _redact_nested_pii(raw_summary, active_salt) if active_salt else raw_summary
             )
-        else:
+        elif isinstance(raw_summary, str):
             s_clean = _strip_nul(raw_summary)
             summary_out = (
                 _redact_url_account_id(s_clean, active_salt)
                 if active_salt and isinstance(s_clean, str) and _has_account_id_param(s_clean)
                 else s_clean
             )
+        else:
+            summary_out = _sanitize_json_value(raw_summary)
 
         issue_row: dict[str, Any] = {
             "issue_id": issue_id,
