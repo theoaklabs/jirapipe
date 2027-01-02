@@ -80,11 +80,11 @@ def test_cli16_m1_m2_yaml_tags_and_anchors() -> None:
         'password: !tag"sec,ret"',
         "password: &anc'sec,ret'",
         'password: !tag"sec}ret"',
-        "password: &{a: 1, b: secret}",
+        "password: &anc{a: 1, b: secret}",
         "password: !tag{a: secret}",
         "{password: !tag\"sec,ret\", next: 'keep'}",
         "{password: &anc'sec,ret', next: 'keep'}",
-        "{password: &{a: 1, b: secret}, next: 'keep'}",
+        "{password: &anc{a: 1, b: secret}, next: 'keep'}",
     ]
     for s in samples:
         red = _redact_secrets(s)
@@ -92,8 +92,8 @@ def test_cli16_m1_m2_yaml_tags_and_anchors() -> None:
         assert "sec}ret" not in red, s
         assert "secret" not in red, s
 
-    # Multiline flow mapping prefixed by bare '&' or '!tag'
-    multi = "password: &{\n  a: secret1,\n  b: secret2\n}\nother: keep\n"
+    # Multiline flow mapping prefixed by named '&anc' or '!tag'
+    multi = "password: &anc{\n  a: secret1,\n  b: secret2\n}\nother: keep\n"
     red_multi = _redact_secrets(multi)
     assert "secret1" not in red_multi
     assert "secret2" not in red_multi

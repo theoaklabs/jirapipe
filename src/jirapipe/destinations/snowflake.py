@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import serialization
 from jirapipe.destinations.parquet import (
     _encode_bytes_for_text,
     _extract_pk_ci,
+    _pk_str,
     _strip_trailing_zeros_exact,
 )
 from jirapipe.transform import (
@@ -712,7 +713,7 @@ class SnowflakeDestination:
         chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
 
         def _is_nonempty_pk_val(v: Any) -> bool:
-            return v is not None and not isinstance(v, bool) and bool(_clean_json_str(_safe_str(v)).strip())
+            return bool(_pk_str(v))
 
         def _get_ci(r: dict[str, Any], col: str) -> Any:
             col_low = col.lower()
@@ -722,7 +723,7 @@ class SnowflakeDestination:
                 if is_pk_col:
                     if _is_nonempty_pk_val(v):
                         return v
-                elif v is not None and (not isinstance(v, str) or v.strip() != ""):
+                elif v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
                     return v
             fallback = r.get(col)
             for k, v in r.items():
@@ -730,7 +731,7 @@ class SnowflakeDestination:
                     if is_pk_col:
                         if _is_nonempty_pk_val(v):
                             return v
-                    elif v is not None and (not isinstance(v, str) or v.strip() != ""):
+                    elif v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
                         return v
                     if fallback is None:
                         fallback = v

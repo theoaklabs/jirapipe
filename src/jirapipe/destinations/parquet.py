@@ -66,8 +66,10 @@ _UTC_TZ_ALIASES = frozenset({"UTC", "+00:00", "ETC/UTC", "Z", "GMT", "ETC/GMT", 
 def _pk_str(val: Any) -> str:
     if val is None or isinstance(val, bool):
         return ""
-    s = _clean_json_str(_safe_str(val))
-    return "" if not s.strip() else s
+    s = _stringify_value(val)
+    if s is None or not s.strip():
+        return ""
+    return s
 
 
 def _extract_pk_ci(row: dict[str, Any], pk: str) -> str:

@@ -21,12 +21,12 @@ from jirapipe.jira_client import JiraClient
 from jirapipe.license import LicenseError, verify_license_key
 from jirapipe.pipeline import run_sync
 
-_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer|apikey)\s*=\s*")
+_SECRET_KEY_RE = re.compile(r"(?i)\b(?:password|bearer|api_?key|token|secret)\s*=\s*")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
 _PARAM_AUTH_HEADER_RE = re.compile(
-    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|\\*["'](?:[ \t]+(?:\r?\n[ \t]+){0,4}(?=[^\r\n,}\]])|(?:\r?\n[ \t]+){1,4}|(?=[^\r\n,}\]\s]))))"""
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|(?:\r?\n|\\r\\n|\\n)[ \t]*|\\*["'](?:(?=[^\r\n,}\]\s])|[ \t]{1,32}(?=["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=)|(?:\r?\n[ \t]+){1,4}(?=["']?[A-Za-z0-9_.-]{1,64}[ \t]{0,8}=))))"""
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
@@ -36,21 +36,21 @@ _AUTH_HEADER_TOKEN_RE = re.compile(
       | ((?:Token|ApiKey)(?:[ \t]+(?:\r?\n[ \t]*){0,2}|(?:\r?\n[ \t]*){1,2}|:[ \t]*(?:\r?\n[ \t]*){0,2})(?:\\*["'])?)([A-Za-z0-9._~+/=%:;!*$@-]{8,})
     )"""
 )
-_JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
+_JSON_PASSWORD_RE = re.compile(r'("(?:password|bearer|api_?key|token|secret)"\s*:\s*")((?:[^"\\]|\\.)*)(")', re.IGNORECASE)
 _SINGLE_QUOTED_PASSWORD_RE = re.compile(
-    r"('(?:password|bearer)'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
+    r"('(?:password|bearer|api_?key|token|secret)'\s*:\s*')((?:''|\\.|[^'\\])*)(')",
     re.IGNORECASE,
 )
 _NUMERIC_PASSWORD_RE = re.compile(
-    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
+    r"""((?:(?<!\\)\\+["']|(?<!\\)["'])(?:password|bearer|api_?key|token|secret)(?:(?<!\\)\\+["']|(?<!\\)["'])\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)""",
     re.IGNORECASE,
 )
-_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
+_ESCAPED_JSON_KEY_RE = re.compile(r'(?<!\\)(\\+)"(password|bearer|api_?key|token|secret)\1"[ \t]*:[ \t]*((?<!\\)\\*)"', re.IGNORECASE)
 _YAML_LINE_RE = re.compile(
-    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|bearer)["']?)[ \t]*:[ \t]*)"""
+    r"""(?i)^([ \t]*(?:(?:[0-9A-Za-z_.:T+\[\]()/=|-]+[ \t]+){1,48}|(?:-[ \t]+))?(?:["']?(?:password|bearer|api_?key)["']?)[ \t]*:[ \t]*|[ \t]*(?:-[ \t]+)?(?:["']?(?:token|secret)["']?)[ \t]*:[ \t]*)"""
 )
 _YAML_FLOW_KEY_RE = re.compile(
-    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
+    r"""(?i)([\{,][ \t]*(?:\r?\n[ \t]*)?["']?(?:password|bearer|api_?key|token|secret)["']?[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"""
 )
 
 
@@ -254,8 +254,8 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             pos = i
     return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
-_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']*)(?:[ \t]+|(?=[,}\]{\[\"']|$)))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']*)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$)))+")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t]+|(?=[,}\]{\[\"']|$)))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$)))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -297,6 +297,15 @@ def _redact_param_auth_headers(text: str) -> str:
         else:
             open_q = ""
             open_bs = 0
+
+        if (
+            open_q == ""
+            and not (val_q and sep.startswith(val_q))
+            and sep
+            and (sep.startswith(("\\n", "\\r")) or (sep[0] in "\r\n" and not sep.endswith((" ", "\t"))))
+        ):
+            pos = m.end()
+            continue
 
         if open_q:
             i = m.end()
@@ -350,7 +359,7 @@ def _redact_param_auth_headers(text: str) -> str:
                 end -= 1
 
         if end > m.end():
-            out.append("***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else " ***")
+            out.append("***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) or sep.endswith(("\\n", "\\r")) else " ***")
         pos = end
     return "".join(out)
 
@@ -598,10 +607,10 @@ def _redact_uri_passwords(text: str) -> str:
     n = len(text)
     seg_ws_end = -1
     seg_last_at = -1
+    seg_last_any_at = -1
     seg_next_colon = -2
     seg_next_delim = -2
-    seg_next_dq = -2
-    seg_next_sq = -2
+    seg_next_q_cache: dict[tuple[str, int], int] = {}
     max_failed_q_scan = -1
     while pos < n:
         sep = text.find("://", pos)
@@ -655,32 +664,47 @@ def _redact_uri_passwords(text: str) -> str:
                     seg_last_at = at_idx
                     break
                 at_search_end = at_idx
+            seg_last_any_at = -1
+            any_at_idx = text.rfind("@", auth_start, seg_ws_end)
+            while any_at_idx != -1:
+                if any_at_idx + 1 < seg_ws_end and text[any_at_idx + 1].isalnum():
+                    seg_last_any_at = any_at_idx
+                    break
+                any_at_idx = text.rfind("@", auth_start, any_at_idx)
             seg_next_colon = -2
             seg_next_delim = -2
-            seg_next_dq = -2
-            seg_next_sq = -2
+            seg_next_q_cache = {}
         ws_end = seg_ws_end
         last_at = seg_last_at
         seg_next_q = -1
         if open_q in ('"', "'"):
-            cur_q = seg_next_dq if open_q == '"' else seg_next_sq
-            if cur_q == -2 or (cur_q != -1 and cur_q < auth_start):
-                q_scan = auth_start
-                found_q = -1
-                while q_scan < ws_end:
-                    idx_q = text.find(open_q, q_scan, ws_end)
-                    if idx_q == -1:
-                        break
-                    if idx_q + 1 == ws_end or text[idx_q + 1] in ",;}])>\"'\\":
-                        found_q = idx_q
-                        break
-                    q_scan = idx_q + 1
-                cur_q = found_q
-                if open_q == '"':
-                    seg_next_dq = cur_q
-                else:
-                    seg_next_sq = cur_q
-            seg_next_q = cur_q
+            q_key = (open_q, open_q_bs)
+            if q_key in seg_next_q_cache or len(seg_next_q_cache) < 8:
+                cur_q = seg_next_q_cache.get(q_key, -2)
+                if cur_q == -2 or (cur_q != -1 and cur_q < auth_start):
+                    q_scan = auth_start
+                    found_q = -1
+                    while q_scan < ws_end:
+                        idx_q = text.find(open_q, q_scan, ws_end)
+                        if idx_q == -1:
+                            break
+                        bs_c = 0
+                        bs_p = idx_q - 1
+                        while bs_p >= auth_start and text[bs_p] == "\\":
+                            bs_c += 1
+                            bs_p -= 1
+                        is_close_q = (
+                            _is_closing_escaped_quote(bs_c, open_q_bs)
+                            if open_q_bs > 0
+                            else (bs_c % 2 == 0)
+                        )
+                        if is_close_q and (idx_q + 1 == ws_end or text[idx_q + 1] in ",;}])>\"'\\"):
+                            found_q = idx_q
+                            break
+                        q_scan = idx_q + 1
+                    cur_q = found_q
+                    seg_next_q_cache[q_key] = cur_q
+                seg_next_q = cur_q
         if seg_next_colon == -2 or (seg_next_colon != -1 and seg_next_colon < auth_start):
             seg_next_colon = text.find(":", auth_start, ws_end)
         colon = seg_next_colon
@@ -746,7 +770,14 @@ def _redact_uri_passwords(text: str) -> str:
                 or not valid_userinfo_prefix
                 or (open_q != "" and seg_next_q != -1 and seg_next_q < ns)
             )
-            if not is_sep_uri and valid_userinfo_prefix and last_at > next_sep + 2:
+            if (
+                not is_sep_uri
+                and valid_userinfo_prefix
+                and (
+                    last_at > next_sep + 2
+                    or (seg_last_any_at > next_sep + 2 and text[ns - 1] not in ",;\"'()[]{}<>")
+                )
+            ):
                 scan_from = next_sep + 3
                 continue
             end = ns if has_scheme else next_sep
@@ -1574,6 +1605,8 @@ def audit(
         with JiraClient(
             s, e, t, cloud_id=cloud_id, scoped_token=scoped_token, auth_mode=auth_mode
         ) as client:
+            if cloud_id and cloud_id.strip():
+                client.verify_cloud_id_binding()
             report = run_audit(
                 client,
                 projects=proj_list or None,

@@ -20,7 +20,6 @@ from jirapipe.destinations.parquet import (
     _INT64_MAX,
     _INT64_MIN,
     TABLE_PKS,
-    _encode_bytes_for_text,
     _normalize_utc,
     _pk_str,
     _safe_partition_key,

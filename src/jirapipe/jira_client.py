@@ -25,7 +25,7 @@ import httpcore
 import httpx
 
 from jirapipe import __version__
-from jirapipe.transform import _clean_json_str, _safe_str
+from jirapipe.transform import _MAX_SAFE_STR_INT_BITS, _clean_json_str, _safe_json_dumps, _safe_str
 
 _CLOUD_ID_RE = re.compile(r"\A[a-zA-Z0-9-]{8,128}\Z")
 _NUMERIC_LABEL_RE = re.compile(r"\A(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)\Z")
@@ -39,7 +39,9 @@ _BLOCKED_IPV6_NETS = (
     ipaddress.IPv6Network("::/96"),              # IPv4-compatible IPv6
     ipaddress.IPv6Network("::ffff:0:0:0/96"),    # IPv4-translated
     ipaddress.IPv6Network("2001::/32"),          # Teredo
+    ipaddress.IPv6Network("2001:3::/32"),        # AMT
     ipaddress.IPv6Network("2001:20::/28"),       # ORCHIDv2
+    ipaddress.IPv6Network("fec0::/10"),          # Deprecated site-local
 )
 _SIXTOFOUR_NET = ipaddress.IPv6Network("2002::/16")
 
@@ -77,8 +79,9 @@ def _has_disallowed_unicode_ctrl(s: str) -> bool:
         ord(ch) < 32
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
-        or ch in ("\u034f", "\u3164")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
+        or "\U000e0100" <= ch <= "\U000e01ef"
         for ch in s
     )
 
@@ -685,7 +688,7 @@ def _validate_api_path(path: str) -> str:
     else:
         if unquote(candidate) != candidate:
             raise JiraApiError(f"Refusing excessively percent-encoded API path: {path!r}")
-    if "\\" in candidate or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in candidate):
+    if "\\" in candidate or _has_disallowed_unicode_ctrl(candidate):
         raise JiraApiError(f"Refusing unsafe decoded API path: {path!r}")
     for seg in candidate.split("/"):
         base_seg = seg.split(";", 1)[0]
@@ -716,7 +719,8 @@ def _parse_int(val: Any, default: int) -> int:
     try:
         if isinstance(val, float) and not math.isfinite(val):
             return default
-        return int(val)
+        res = int(val)
+        return res if res.bit_length() <= _MAX_SAFE_STR_INT_BITS else default
     except (TypeError, ValueError, OverflowError):
         return default
 
@@ -892,7 +896,7 @@ class JiraClient:
         if resp.status_code >= 400:
             _raise_for_error(resp, f"GET {site_url}/_edge/tenant_info")
         data = _parse_json(resp, f"GET {site_url}/_edge/tenant_info")
-        cid_raw = str((data if isinstance(data, dict) else {}).get("cloudId") or "").strip()
+        cid_raw = _safe_str((data if isinstance(data, dict) else {}).get("cloudId") or "").strip()
         if not cid_raw:
             raise JiraApiError(f"Missing cloudId in {site_url}/_edge/tenant_info response.")
         try:
@@ -1023,7 +1027,7 @@ class JiraClient:
         resp = self._request("GET", "/rest/api/3/myself")
         _raise_for_error(resp, "GET /rest/api/3/myself")
         data = _parse_json(resp, "GET /rest/api/3/myself")
-        return str((data if isinstance(data, dict) else {}).get("timeZone") or "UTC")
+        return _safe_str((data if isinstance(data, dict) else {}).get("timeZone") or "UTC")
 
     def get_fields(self) -> list[dict[str, Any]]:
         resp = self._request("GET", "/rest/api/3/field")
@@ -1075,7 +1079,7 @@ class JiraClient:
                 empty_pages += 1
 
             raw_next = data.get("nextPageToken")
-            next_token = str(raw_next) if raw_next else None
+            next_token = _safe_str(raw_next) if raw_next else None
             is_last = _is_true_flag(data.get("isLast"))
             if is_last or not next_token:
                 break
@@ -1145,7 +1149,7 @@ class JiraClient:
                     page_ids.append(pid)
                     tagged_values.append(("id", pid, v))
                 else:
-                    s_item = json.dumps(v, sort_keys=True, default=_safe_str)
+                    s_item = _safe_json_dumps(v, sort_keys=True)
                     occ = item_occ.get(s_item, 0)
                     item_occ[s_item] = occ + 1
                     sig_key = f"{occ}:{s_item}"
@@ -1249,7 +1253,7 @@ class JiraClient:
                     page_ids.append(pid)
                     tagged_values.append(("id", pid, v))
                 else:
-                    s_item = json.dumps(v, sort_keys=True, default=_safe_str)
+                    s_item = _safe_json_dumps(v, sort_keys=True)
                     occ = item_occ.get(s_item, 0)
                     item_occ[s_item] = occ + 1
                     sig_key = f"{occ}:{s_item}"
@@ -1483,7 +1487,7 @@ class JiraClient:
                 if all(aid in seen_account_ids for aid in page_ids):
                     break
             else:
-                sig = json.dumps(users, sort_keys=True, default=_safe_str)
+                sig = _safe_json_dumps(users, sort_keys=True)
                 if sig in seen_page_sigs:
                     break
                 seen_page_sigs.add(sig)

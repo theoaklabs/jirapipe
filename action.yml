@@ -258,7 +258,7 @@ runs:
         [ -n "${IN_SNOWFLAKE_ROLE}" ] && export SNOWFLAKE_ROLE="${IN_SNOWFLAKE_ROLE}"
         [ -n "${JP_PII_SALT}" ] && export JIRAPIPE_PII_SALT="${JP_PII_SALT}"
 
-        WORKSPACE="$(realpath "${GITHUB_WORKSPACE:-$PWD}")"
+        WORKSPACE="$(realpath -- "${GITHUB_WORKSPACE:-$PWD}")"
         if [[ "${WORKSPACE}" == *:* ]]; then
           gh_error "Workspace path must not contain ':' for Docker bind mounts"
           exit 1
@@ -275,7 +275,7 @@ runs:
             echo "::error::GOOGLE_APPLICATION_CREDENTIALS file not found on host" >&2
             exit 1
           fi
-          CRED_ABS="$(realpath "${GOOGLE_APPLICATION_CREDENTIALS}")"
+          CRED_ABS="$(realpath -- "${GOOGLE_APPLICATION_CREDENTIALS}")"
           if [[ "${CRED_ABS}" == *:* ]]; then
             gh_error "GOOGLE_APPLICATION_CREDENTIALS path must not contain ':'"
             exit 1
@@ -283,12 +283,12 @@ runs:
           RUNNER_TEMP_ABS=""
           RUNNER_TEMP_LOGICAL=""
           if [ -n "${RUNNER_TEMP:-}" ] && [[ "${RUNNER_TEMP}" == /* ]] && [ -d "${RUNNER_TEMP}" ]; then
-            RUNNER_TEMP_ABS="$(realpath "${RUNNER_TEMP}")"
-            RUNNER_TEMP_LOGICAL="$(realpath -s "${RUNNER_TEMP}")"
+            RUNNER_TEMP_ABS="$(realpath -- "${RUNNER_TEMP}")"
+            RUNNER_TEMP_LOGICAL="$(realpath -s -- "${RUNNER_TEMP}")"
           fi
           NEED_RUNNER_TEMP="false"
           if [ -n "${RUNNER_TEMP_ABS}" ] && [ "${RUNNER_TEMP_ABS}" != "/" ] && [ "${RUNNER_TEMP_ABS}" != "/tmp" ] && [ "${RUNNER_TEMP_ABS}" != "/var/tmp" ] && [[ "${RUNNER_TEMP_ABS}" != *:* ]]; then
-            if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -Eq '"type"[[:space:]]*:[[:space:]]*"external_account"' "${CRED_ABS}" 2>/dev/null; then
+            if [[ "${CRED_ABS}" == "${RUNNER_TEMP_ABS}/"* ]] || grep -Eq -- '"type"[[:space:]]*:[[:space:]]*"external_account"' "${CRED_ABS}" 2>/dev/null; then
               NEED_RUNNER_TEMP="true"
             fi
           fi
@@ -320,7 +320,7 @@ runs:
             echo "::error::AWS_WEB_IDENTITY_TOKEN_FILE not found on host" >&2
             exit 1
           fi
-          OIDC_ABS="$(realpath "${AWS_WEB_IDENTITY_TOKEN_FILE}")"
+          OIDC_ABS="$(realpath -- "${AWS_WEB_IDENTITY_TOKEN_FILE}")"
           if [[ "${OIDC_ABS}" == *:* ]]; then
             gh_error "AWS_WEB_IDENTITY_TOKEN_FILE path must not contain ':'"
             exit 1
@@ -343,7 +343,7 @@ runs:
             echo "::error::SNOWFLAKE_PRIVATE_KEY_PATH file not found on host" >&2
             exit 1
           fi
-          KEY_ABS="$(realpath "${SNOWFLAKE_PRIVATE_KEY_PATH}")"
+          KEY_ABS="$(realpath -- "${SNOWFLAKE_PRIVATE_KEY_PATH}")"
           if [[ "${KEY_ABS}" == *:* ]]; then
             gh_error "SNOWFLAKE_PRIVATE_KEY_PATH path must not contain ':'"
             exit 1
@@ -378,7 +378,7 @@ runs:
             exit 1
           fi
           local ca_abs
-          ca_abs="$(realpath "${ca_val}")"
+          ca_abs="$(realpath -- "${ca_val}")"
           if [[ "${ca_abs}" == *:* ]]; then
             gh_error "${var_name} path must not contain ':'"
             exit 1
@@ -436,7 +436,7 @@ runs:
             case "${JP_OUTPUT_DIR}" in
               ""|/*) gh_error "output_dir must be a relative path inside the workspace (got '${JP_OUTPUT_DIR}')"; exit 1 ;;
             esac
-            OUT_ABS="$(realpath -m "${WORKSPACE}/${JP_OUTPUT_DIR}")"
+            OUT_ABS="$(realpath -m -- "${WORKSPACE}/${JP_OUTPUT_DIR}")"
             case "${OUT_ABS}" in
               "${WORKSPACE}/"*) ;;
               *) gh_error "Invalid output_dir '${JP_OUTPUT_DIR}' (must resolve strictly inside workspace)"; exit 1 ;;

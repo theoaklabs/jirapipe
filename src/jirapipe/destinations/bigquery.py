@@ -16,6 +16,7 @@ from google.cloud import bigquery
 from jirapipe.destinations.parquet import (
     _encode_bytes_for_text,
     _extract_pk_ci,
+    _pk_str,
     _strip_trailing_zeros_exact,
 )
 from jirapipe.transform import (
@@ -296,7 +297,7 @@ def _escape_bq_ident(name: str) -> str:
 
 
 def _is_nonempty_pk_val(v: Any) -> bool:
-    return v is not None and not isinstance(v, bool) and bool(_clean_json_str(_safe_str(v)).strip())
+    return bool(_pk_str(v))
 
 
 def _serialize_bq_row(
@@ -312,7 +313,7 @@ def _serialize_bq_row(
     for k, v in row.items():
         kl = _safe_str(k).lower()
         lower_row.setdefault(kl, v)
-        if v is not None and (not isinstance(v, str) or v.strip() != ""):
+        if v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
             lower_nonempty_row.setdefault(kl, v)
         if pk_low is not None and kl == pk_low and _is_nonempty_pk_val(v):
             lower_nonempty_pk.setdefault(kl, v)
@@ -321,13 +322,13 @@ def _serialize_bq_row(
         sf_low = sf.name.lower()
         is_pk_col = pk_low is not None and sf_low == pk_low
         if is_pk_col:
-            if sf.name in row and _is_nonempty_pk_val(row[sf.name]):
-                val = row[sf.name]
+            if pk is not None and pk in row and _is_nonempty_pk_val(row[pk]):
+                val = row[pk]
             else:
                 val = lower_nonempty_pk.get(sf_low, lower_row.get(sf_low))
         elif sf.name in row:
             val = row[sf.name]
-            if (val is None or (isinstance(val, str) and val.strip() == "")) and sf_low in lower_nonempty_row:
+            if (val is None or (isinstance(val, str) and _clean_json_str(val).strip() == "")) and sf_low in lower_nonempty_row:
                 val = lower_nonempty_row[sf_low]
         else:
             val = lower_nonempty_row.get(sf_low, lower_row.get(sf_low))
