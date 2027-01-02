@@ -190,7 +190,7 @@ def build_incremental_jql(
         cleaned_jql = _validate_jql_filter(jql_filter)
         clauses.append(f"({cleaned_jql})")
     if since_days is not None:
-        if isinstance(since_days, bool) or since_days <= 0:
+        if isinstance(since_days, bool) or not isinstance(since_days, int) or since_days <= 0:
             raise ValueError("--since-days must be a positive integer.")
     if watermark_utc is not None:
         since_str = format_jql_watermark(watermark_utc, tz_name)
@@ -243,9 +243,9 @@ def run_sync(
     pii_salt: str | None = None,
 ) -> SyncResult:
     """Run an incremental (or full) Jira Cloud sync respecting license entitlements."""
-    if isinstance(batch_size, bool) or batch_size < 1:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer.")
-    if since_days is not None and (isinstance(since_days, bool) or since_days <= 0):
+    if since_days is not None and (isinstance(since_days, bool) or not isinstance(since_days, int) or since_days <= 0):
         raise ValueError("--since-days must be a positive integer.")
     if max_runtime_minutes is not None:
         if (

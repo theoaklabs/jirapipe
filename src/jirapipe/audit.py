@@ -77,9 +77,9 @@ def run_audit(
     max_issues: int | None = None,
 ) -> AuditReport:
     """Inspect trailing-window Jira Cloud activity and estimate MAR / connector spend."""
-    if isinstance(days, bool) or days < 1 or days > 3650:
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > 3650:
         raise ValueError("days must be an integer between 1 and 3650.")
-    if max_issues is not None and (isinstance(max_issues, bool) or max_issues < 1):
+    if max_issues is not None and (isinstance(max_issues, bool) or not isinstance(max_issues, int) or max_issues < 1):
         raise ValueError("max_issues must be a positive integer.")
 
     proj_list = validate_project_keys(projects)

@@ -122,7 +122,7 @@ def _clean_json_str(s: str) -> str:
     cleaned = s.replace("\x00", "")
     return _SURROGATE_RE.sub("\ufffd", cleaned)
 _ACCOUNT_ID_QS_RE = re.compile(
-    r"(account(?:id|%49d|%69d)[ \t\u00a0]*(?:=|%3d|%253d)\s*)((?:(?!(?:%26|%2526))[^&\s])+)",
+    r"(account(?:id|%49d|%69d)\s*(?:=|%3d|%253d)\s*)((?:(?!(?:%26|%2526))[^&\s])+)",
     re.IGNORECASE,
 )
 _WIKI_OPEN_RE = re.compile(r"\[~accountid:", re.IGNORECASE | re.ASCII)

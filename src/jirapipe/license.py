@@ -122,10 +122,11 @@ def _extract_host(site_url: str | None) -> str:
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
         or (ch.isspace() and ch not in " \t\r\n")
-        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2024", "\u2065", "\u2800", "\u3164", "\uffa0")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u1806", "\u180b", "\u180c", "\u180d", "\u180f", "\u2024", "\u2065", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
         or "\ufff0" <= ch <= "\ufff8"
         or "\U000e0000" <= ch <= "\U000e0fff"
+        or (not ch.isascii() and (not (nf := unicodedata.normalize("NFKC", ch)) or any(c in "./\\:@?#0123456789" for c in nf)))
         for ch in site_url
     ):
         return ""
@@ -192,7 +193,31 @@ def verify_license_key(
     site_url: str | None = None,
 ) -> LicenseEntitlements:
     """Verify an offline JP1.<payload>.<sig> Ed25519 license key or return free-tier limits."""
-    if not license_key or not license_key.strip():
+    if not license_key:
+        free_cfg = TIER_MATRIX["free"]
+        return LicenseEntitlements(
+            tier="free",
+            org="Free / Community",
+            max_issues=free_cfg["max_issues"],  # type: ignore[arg-type]
+            audit=True,
+            changelog_history=True,
+            customfield_ddl=True,
+            jsm_slas=True,
+            allowed_destinations=ALL_DESTINATIONS,
+            days_until_expiry=None,
+            sites=(),
+            max_sites=1,
+            license_fingerprint=None,
+        )
+    if not license_key.strip():
+        if any(
+            ord(ch) < 32
+            or (0x7F <= ord(ch) <= 0x9F)
+            or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+            or (ch.isspace() and ch not in " \t\r\n")
+            for ch in license_key
+        ):
+            raise LicenseError("Invalid license key.")
         free_cfg = TIER_MATRIX["free"]
         return LicenseEntitlements(
             tier="free",
@@ -325,9 +350,11 @@ def verify_license_key(
 
     days_left = max(0, int((expires_dt - check_now).total_seconds() // 86400))
     fingerprint = hashlib.sha256(cleaned_key_ascii).hexdigest()[:16]
+    raw_org = str(payload.get("org") or "Licensed Organization")
+    clean_org = "".join(ch for ch in raw_org if ord(ch) >= 32 and not (0x7F <= ord(ch) <= 0x9F)).strip()
     return LicenseEntitlements(
         tier=tier,
-        org=str(payload.get("org") or "Licensed Organization"),
+        org=clean_org or "Licensed Organization",
         max_issues=cfg["max_issues"],  # type: ignore[arg-type]
         audit=bool(cfg["audit"]),
         changelog_history=bool(cfg["changelog_history"]),

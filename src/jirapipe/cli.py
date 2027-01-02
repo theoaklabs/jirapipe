@@ -169,6 +169,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             continue
         ch = text[i]
         if ch in "|>":
+            start = i
             depth = 0
             in_q = ""
             while i < n:
@@ -185,7 +186,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                     elif c == in_q:
                         in_q = ""
                 else:
-                    if c in ('"', "'"):
+                    if c in ('"', "'") and (i == start + 1 or text[i - 1] in " \t"):
                         in_q = c
                     elif c in "{[":
                         depth += 1
@@ -196,6 +197,20 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                     elif c == "," and depth == 0:
                         break
                 i += 1
+            if in_q:
+                i = start
+                depth = 0
+                while i < n:
+                    c = text[i]
+                    if c in "{[":
+                        depth += 1
+                    elif c in "}]":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif c == "," and depth == 0:
+                        break
+                    i += 1
             out.append("***")
             pos = min(i, n)
             continue
@@ -287,7 +302,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             pos = i
     return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S*)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
-_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t]+|(?=[,}\]{\[\"']|$))|&[ \t]*(?=[{\[\"'|>]))+")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t]+|(?=[,}\]{\[\"']|$))|&[ \t]*(?=[{\[\"'|>])|&[ \t]+(?=[&!]))+")
 _YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[\"']*|&[^\s,}\]{\[\"']+)(?:[ \t\r\n]+|(?=[,}\]{\[\"']|$))|&[ \t\r\n]*(?=[#{\[\"'|>])|&[ \t\r\n]+(?=[^\s,}\]]))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
@@ -554,28 +569,34 @@ def _find_uri_password_span(text: str, auth_start: int, end: int) -> tuple[int, 
     ats = ats_rev[::-1]
     at_delims = delims_rev[::-1]
     if len(ats) == 1:
-        delim_pos = -1
-        for j in range(colon + 1, ats[0]):
-            if text[j] in "/?#":
-                delim_pos = j
-                break
-        if delim_pos != -1:
-            host_part = text[auth_start:colon]
-            explicit_host = (
-                "." in host_part
-                or host_part.lower() == "localhost"
-                or (host_part.startswith("[") and host_part.endswith("]"))
-            )
-            if explicit_host and _looks_like_real_host(text[auth_start:delim_pos]):
-                if text[delim_pos] in "?#":
-                    return None
-                post_seg = text[ats[0] + 1 : at_delims[0]].rstrip(")>],;\"'\\}")
-                if (
-                    any(c in "?#" for c in text[delim_pos : ats[0]])
-                    or not _looks_like_real_host(post_seg)
-                    or ("/" in text[delim_pos + 1 : ats[0]] and at_delims[0] == end)
-                ):
-                    return None
+        scheme_end = auth_start - 3
+        scheme_start = scheme_end
+        while scheme_start > 0 and (text[scheme_start - 1].isalnum() or text[scheme_start - 1] in "+.-"):
+            scheme_start -= 1
+        scheme_low = text[scheme_start:scheme_end].lower() if scheme_end > scheme_start else ""
+        if scheme_low in {"http", "https", "ws", "wss", "ftp"}:
+            delim_pos = -1
+            for j in range(colon + 1, ats[0]):
+                if text[j] in "/?#":
+                    delim_pos = j
+                    break
+            if delim_pos != -1:
+                host_part = text[auth_start:colon]
+                explicit_host = (
+                    "." in host_part
+                    or host_part.lower() == "localhost"
+                    or (host_part.startswith("[") and host_part.endswith("]"))
+                )
+                if explicit_host and _looks_like_real_host(text[auth_start:delim_pos]):
+                    if text[delim_pos] in "?#":
+                        return None
+                    post_seg = text[ats[0] + 1 : at_delims[0]].rstrip(")>],;\"'\\}")
+                    if (
+                        any(c in "?#" for c in text[delim_pos : ats[0]])
+                        or not _looks_like_real_host(post_seg)
+                        or ("/" in text[delim_pos + 1 : ats[0]] and at_delims[0] == end)
+                    ):
+                        return None
         return (colon + 1, ats[0]) if colon + 1 < ats[0] else None
 
     # Track whether a ?, #, or / precedes each '@' after the first '@'
@@ -1568,9 +1589,23 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
                 candidates.append(s.replace("\\r\\n", "\n").replace("\\n", "\n"))
                 candidates.append(s.replace("\n", "\\n"))
 
+    # Expand exact runtime secrets with URL-encoded and base64 forms
+    expanded_candidates: list[str] = []
+    for sec in candidates:
+        if not sec:
+            continue
+        expanded_candidates.append(sec)
+        if len(sec) >= 6 and "://" not in sec and "PRIVATE KEY" not in sec:
+            pct = quote(sec, safe="")
+            if pct and pct != sec:
+                expanded_candidates.append(pct)
+            b64 = base64.b64encode(sec.encode("utf-8")).decode("ascii")
+            if b64 and b64 != sec:
+                expanded_candidates.append(b64)
+
     # Replace longer secrets first to avoid partial residue
     unique_secrets = sorted(
-        {sec for sec in candidates if sec and len(sec) >= 4},
+        {sec for sec in expanded_candidates if sec and len(sec) >= 4},
         key=len,
         reverse=True,
     )
@@ -1952,6 +1987,8 @@ def sync(
         )
 
     # Validate required destination args BEFORE opening JiraClient / making network calls.
+    if dest == "parquet" and not (output_dir and output_dir.strip()):
+        raise click.ClickException("--output-dir must be non-empty for --dest parquet.")
     if dest == "s3" and not (s3_uri and s3_uri.strip()):
         raise click.ClickException("--s3-uri or JIRAPIPE_S3_URI is required for --dest s3.")
     if dest == "postgres" and not (postgres_dsn and postgres_dsn.strip()):

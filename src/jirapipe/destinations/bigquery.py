@@ -391,12 +391,28 @@ def _serialize_bq_row(
         elif ftype == "FLOAT64":
             if isinstance(val, (bool, bytes, bytearray)):
                 out[sf.name] = None
-            elif isinstance(val, str) and "_" in val:
-                out[sf.name] = None
             else:
+                s_val: str | None = None
+                if isinstance(val, str):
+                    s_val = val.strip()
+                    if not s_val or "_" in s_val or not s_val.isascii():
+                        out[sf.name] = None
+                        continue
                 try:
-                    fval = float(val)
-                    out[sf.name] = fval if math.isfinite(fval) else None
+                    fval = float(s_val if s_val is not None else val)
+                    if not math.isfinite(fval):
+                        out[sf.name] = None
+                    elif fval == 0.0 and isinstance(val, Decimal) and not val.is_zero():
+                        out[sf.name] = None
+                    elif fval == 0.0 and s_val is not None:
+                        try:
+                            dval = Decimal(s_val)
+                        except (InvalidOperation, ValueError):
+                            out[sf.name] = None
+                        else:
+                            out[sf.name] = fval if (dval.is_finite() and dval.is_zero()) else None
+                    else:
+                        out[sf.name] = fval
                 except (TypeError, ValueError, OverflowError):
                     out[sf.name] = None
         elif ftype == "INT64":

@@ -389,22 +389,27 @@ class S3ParquetDestination:
         info = self.fs.get_file_info(issues_prefix)
         if info.type != pafs.FileType.Directory:
             return
-        def _part_suffix(p: str) -> str:
-            idx = p.rfind("/project=")
-            return p[idx:] if idx != -1 else p
+        def _issue_part_rel(p: str) -> str | None:
+            marker = "/issues/"
+            idx = p.rfind(marker)
+            if idx == -1:
+                return None
+            rel = p[idx + len(marker) :]
+            if not rel.startswith("project=") or not rel.endswith("/part-00000.parquet"):
+                return None
+            return rel
 
         selector = pafs.FileSelector(issues_prefix, recursive=True)
         for entry in self.fs.get_file_info(selector):
             if entry.type != pafs.FileType.File:
                 continue
-            rel_suffix = entry.path[len(issues_prefix):] if entry.path.startswith(issues_prefix) else entry.path
-            if not rel_suffix.endswith("/part-00000.parquet") or "/project=" not in rel_suffix:
+            entry_rel = _issue_part_rel(entry.path)
+            if entry_rel is None:
                 continue
-            entry_suffix = _part_suffix(entry.path)
             ids_to_remove = {
                 iid
                 for iid, win_obj in winning_obj_by_id.items()
-                if _part_suffix(win_obj) != entry_suffix
+                if _issue_part_rel(win_obj) != entry_rel
             }
             if not ids_to_remove:
                 continue

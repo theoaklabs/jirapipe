@@ -79,10 +79,11 @@ def _has_disallowed_unicode_ctrl(s: str) -> bool:
         ord(ch) < 32
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
-        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2024", "\u2065", "\u2800", "\u3164", "\uffa0")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u1806", "\u180b", "\u180c", "\u180d", "\u180f", "\u2024", "\u2065", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
         or "\ufff0" <= ch <= "\ufff8"
         or "\U000e0000" <= ch <= "\U000e0fff"
+        or (not ch.isascii() and (not (nf := unicodedata.normalize("NFKC", ch)) or any(c in "./\\:@?#0123456789" for c in nf)))
         for ch in s
     )
 

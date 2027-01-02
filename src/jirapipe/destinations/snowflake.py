@@ -306,11 +306,26 @@ def _serialize_sf_val(val: Any, dtype: str = "VARCHAR") -> Any:
     if norm_type in {"DOUBLE", "FLOAT"}:
         if isinstance(val, (bool, bytes, bytearray)):
             return None
-        if isinstance(val, str) and "_" in val:
-            return None
+        s_val: str | None = None
+        if isinstance(val, str):
+            s_val = val.strip()
+            if not s_val or "_" in s_val or not s_val.isascii():
+                return None
         try:
-            fval = float(val)
-            return fval if math.isfinite(fval) else None
+            fval = float(s_val if s_val is not None else val)
+            if not math.isfinite(fval):
+                return None
+            if fval == 0.0:
+                if isinstance(val, Decimal) and not val.is_zero():
+                    return None
+                if s_val is not None:
+                    try:
+                        dval = Decimal(s_val)
+                    except (InvalidOperation, ValueError):
+                        return None
+                    if not dval.is_finite() or not dval.is_zero():
+                        return None
+            return fval
         except (TypeError, ValueError, OverflowError):
             return None
     num_match = _SF_NUMBER_RE.match(norm_type)
@@ -724,35 +739,46 @@ class SnowflakeDestination:
         def _is_nonempty_pk_val(v: Any) -> bool:
             return bool(_pk_str(v))
 
-        def _get_ci(r: dict[str, Any], col: str) -> Any:
-            col_low = col.lower()
-            is_pk_col = col_low == pk.lower()
-            if is_pk_col:
-                if pk in r and _is_nonempty_pk_val(r[pk]):
-                    return r[pk]
-            elif col in r:
-                v = r[col]
-                if v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
-                    return v
-            fallback = r.get(col)
-            for k, v in r.items():
-                if _safe_str(k).lower() == col_low:
-                    if is_pk_col:
-                        if _is_nonempty_pk_val(v):
-                            return v
-                    elif v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
-                        return v
-                    if fallback is None:
-                        fallback = v
-            return fallback
-
+        pk_low = pk.lower()
         cur = self.conn.cursor()
         try:
             cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {stg_fq} ({col_defs})")
-            values = [
-                tuple(_serialize_sf_val(_get_ci(r, c), dtype) for c, dtype in cols)
-                for r in deduped
-            ]
+            values = []
+            for r in deduped:
+                lower_row: dict[str, Any] = {}
+                lower_nonempty_row: dict[str, Any] = {}
+                lower_nonempty_pk: dict[str, Any] = {}
+                for k, v in r.items():
+                    kl = _safe_str(k).lower()
+                    lower_row.setdefault(kl, v)
+                    if v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
+                        lower_nonempty_row.setdefault(kl, v)
+                    if kl == pk_low and _is_nonempty_pk_val(v):
+                        lower_nonempty_pk.setdefault(kl, v)
+                row_vals = []
+                for c, dtype in cols:
+                    c_low = c.lower()
+                    if c_low == pk_low:
+                        if pk in r and _is_nonempty_pk_val(r[pk]):
+                            val = r[pk]
+                        elif c_low in lower_nonempty_pk:
+                            val = lower_nonempty_pk[c_low]
+                        else:
+                            val = r.get(c, lower_row.get(c_low))
+                    elif (
+                        c in r
+                        and r[c] is not None
+                        and (not isinstance(r[c], str) or _clean_json_str(r[c]).strip() != "")
+                    ):
+                        val = r[c]
+                    elif c_low in lower_nonempty_row:
+                        val = lower_nonempty_row[c_low]
+                    else:
+                        val = r.get(c)
+                        if val is None:
+                            val = lower_row.get(c_low)
+                    row_vals.append(_serialize_sf_val(val, dtype))
+                values.append(tuple(row_vals))
             insert_sql = f"INSERT INTO {stg_fq} ({col_list}) VALUES ({placeholders})"
             for idx in range(0, len(values), chunk_size):
                 cur.executemany(insert_sql, values[idx : idx + chunk_size])

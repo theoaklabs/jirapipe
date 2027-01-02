@@ -297,6 +297,7 @@ def rows_to_aligned_arrow_table(
                     widen_to_string.add(col)
             elif "decimal" in fams:
                 dec_by_num: dict[Decimal, set[str]] = {}
+                seen_scales: set[int] = set()
                 scale_mismatch = False
                 for r in rows:
                     dv = r.get(col)
@@ -305,8 +306,13 @@ def rows_to_aligned_arrow_table(
                         if (dv.is_zero() and dv.is_signed()) or (isinstance(dexp, int) and dexp > 0):
                             scale_mismatch = True
                             break
-                        if ex_dec_scale is not None:
-                            if isinstance(dexp, int) and max(0, -dexp) != ex_dec_scale:
+                        if isinstance(dexp, int):
+                            norm_scale = max(0, -dexp)
+                            if ex_dec_scale is not None and norm_scale != ex_dec_scale:
+                                scale_mismatch = True
+                                break
+                            seen_scales.add(norm_scale)
+                            if len(seen_scales) > 1:
                                 scale_mismatch = True
                                 break
                         dec_by_num.setdefault(_strip_trailing_zeros_exact(dv), set()).add(_pk_str(dv))

@@ -874,7 +874,11 @@ class PostgresDestination:
                         else:
                             try:
                                 fval = float(val)
-                                in_subnormal = (fval == 0.0) or (abs(fval) >= _PG_REAL_MIN_SUBNORMAL)
+                                in_subnormal = (
+                                    (not val.is_zero() if isinstance(val, Decimal) else False) is False
+                                    if fval == 0.0
+                                    else abs(fval) >= _PG_REAL_MIN_SUBNORMAL
+                                )
                                 val = (
                                     fval
                                     if (math.isfinite(fval) and abs(fval) <= _PG_REAL_MAX and in_subnormal)
@@ -888,7 +892,12 @@ class PostgresDestination:
                         else:
                             try:
                                 fval = float(val)
-                                val = fval if math.isfinite(fval) else None
+                                if not math.isfinite(fval) or (
+                                    fval == 0.0 and isinstance(val, Decimal) and not val.is_zero()
+                                ):
+                                    val = None
+                                else:
+                                    val = fval
                             except OverflowError:
                                 val = None
                     elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, Decimal):
@@ -908,16 +917,26 @@ class PostgresDestination:
                         val = None
                     elif pg_type in {"REAL", "DOUBLE PRECISION"} and isinstance(val, str):
                         s_val = val.strip()
-                        if not s_val or "_" in s_val:
+                        if not s_val or "_" in s_val or not s_val.isascii():
                             val = None
                         else:
                             try:
                                 fval = float(s_val)
-                                in_rng = (
-                                    abs(fval) <= _PG_REAL_MAX
-                                    and (fval == 0.0 or abs(fval) >= _PG_REAL_MIN_SUBNORMAL)
-                                ) if pg_type == "REAL" else True
-                                val = fval if (math.isfinite(fval) and in_rng) else None
+                                if not math.isfinite(fval):
+                                    val = None
+                                elif fval == 0.0:
+                                    try:
+                                        dval = Decimal(s_val)
+                                    except (InvalidOperation, ValueError):
+                                        val = None
+                                    else:
+                                        val = fval if (dval.is_finite() and dval.is_zero()) else None
+                                else:
+                                    in_rng = (
+                                        abs(fval) <= _PG_REAL_MAX
+                                        and abs(fval) >= _PG_REAL_MIN_SUBNORMAL
+                                    ) if pg_type == "REAL" else True
+                                    val = fval if in_rng else None
                             except (ValueError, OverflowError):
                                 val = None
                     elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, str):
