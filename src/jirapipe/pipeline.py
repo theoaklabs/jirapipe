@@ -301,6 +301,18 @@ def run_sync(
     prior_watermark = destination.get_watermark(source_key)
     if prior_watermark is None and legacy_source_key:
         prior_watermark = destination.get_watermark(legacy_source_key)
+    if isinstance(prior_watermark, datetime):
+        if prior_watermark.tzinfo is None:
+            prior_watermark = prior_watermark.replace(tzinfo=timezone.utc)
+        else:
+            try:
+                prior_watermark = prior_watermark.astimezone(timezone.utc)
+            except OverflowError:
+                prior_watermark = (
+                    datetime.min.replace(tzinfo=timezone.utc)
+                    if prior_watermark.year == 1
+                    else datetime.max.replace(tzinfo=timezone.utc)
+                )
 
     # Track distinct issue IDs persisted in the destination when supported so max_issues
     # is enforced accurately across multiple project scopes AND overlap-window resumes.
@@ -318,10 +330,14 @@ def run_sync(
         and isinstance(state_meta, dict)
         and state_meta.get("is_partial")
     ):
-        try:
-            prior_partial_issues = max(0, int(state_meta.get("partial_issues") or 0))
-        except (TypeError, ValueError, OverflowError):
+        raw_pi = state_meta.get("partial_issues")
+        if isinstance(raw_pi, bool):
             prior_partial_issues = 0
+        else:
+            try:
+                prior_partial_issues = max(0, int(raw_pi or 0))
+            except (TypeError, ValueError, OverflowError):
+                prior_partial_issues = 0
 
     if full_refresh:
         watermark = None

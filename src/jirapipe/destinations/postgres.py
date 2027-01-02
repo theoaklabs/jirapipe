@@ -774,9 +774,9 @@ class PostgresDestination:
                             else:
                                 val = aware
                     elif isinstance(val, float) and not math.isfinite(val) and pg_type not in _TEXT_PG_TYPES:
-                        val = None
+                        val = _pk_str(val) if (col == pk and not pg_type) else None
                     elif isinstance(val, Decimal) and not val.is_finite() and pg_type not in _TEXT_PG_TYPES:
-                        val = None
+                        val = _pk_str(val) if (col == pk and not pg_type) else None
                     elif pg_type in _numeric_pg_types and isinstance(val, bool):
                         val = None
                     elif pg_type in {"JSON", "JSONB"}:

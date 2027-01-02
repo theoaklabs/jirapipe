@@ -79,9 +79,9 @@ def _has_disallowed_unicode_ctrl(s: str) -> bool:
         ord(ch) < 32
         or (0x7F <= ord(ch) <= 0x9F)
         or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
-        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2800", "\u3164", "\uffa0")
+        or ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u2065", "\u2800", "\u3164", "\uffa0")
         or "\ufe00" <= ch <= "\ufe0f"
-        or "\U000e0100" <= ch <= "\U000e01ef"
+        or "\U000e0000" <= ch <= "\U000e0fff"
         for ch in s
     )
 
@@ -260,7 +260,7 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
         raw = os.environ.get(key)
         if not raw or not raw.strip():
             continue
-        if _has_disallowed_unicode_ctrl(raw):
+        if _has_disallowed_unicode_ctrl(raw) or any(ch.isspace() and ch not in " \t\r\n" for ch in raw):
             raise ValueError(f"Invalid proxy URL configured in {key}: contains control characters.")
         url = raw.strip()
         if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in url):
@@ -285,8 +285,10 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
                     "Install socksio or use an http/https proxy."
                 )
             proxies[scheme] = url
-    raw_no_proxy = (os.environ.get("NO_PROXY") or "").strip() or (os.environ.get("no_proxy") or "").strip()
-    no_proxy = [item.strip().lower() for item in raw_no_proxy.split(",") if item.strip()]
+    np_upper = os.environ.get("NO_PROXY") or ""
+    np_lower = os.environ.get("no_proxy") or ""
+    raw_no_proxy = np_upper if np_upper.strip() else np_lower
+    no_proxy = [item.lower() for item in raw_no_proxy.split(",") if item.strip()]
     return proxies, no_proxy
 
 
@@ -309,7 +311,7 @@ def _is_valid_port(s: str) -> bool:
 def _parse_no_proxy_rules(raw_entries: list[str]) -> list[_NoProxyRule]:
     rules: list[_NoProxyRule] = []
     for raw in raw_entries:
-        if _has_disallowed_unicode_ctrl(raw):
+        if _has_disallowed_unicode_ctrl(raw) or any(ch.isspace() and ch not in " \t\r\n" for ch in raw):
             continue
         entry = raw.strip().lower()
         if not entry:
@@ -665,6 +667,7 @@ def _validate_api_path(path: str) -> str:
         or "#" in path
         or "\\" in path
         or _has_disallowed_unicode_ctrl(path)
+        or any(ch.isspace() or 0xD800 <= ord(ch) <= 0xDFFF for ch in path)
     ):
         raise JiraApiError(f"Refusing unsafe API path: {path!r}")
     path_only = path.split("?", 1)[0]
@@ -673,7 +676,7 @@ def _validate_api_path(path: str) -> str:
         raise JiraApiError(f"Refusing encoded path separator in API path: {path!r}")
     candidate = path_only
     for _ in range(10):
-        if "\\" in candidate or _has_disallowed_unicode_ctrl(candidate):
+        if "\\" in candidate or _has_disallowed_unicode_ctrl(candidate) or any(ch.isspace() or 0xD800 <= ord(ch) <= 0xDFFF for ch in candidate):
             raise JiraApiError(f"Refusing unsafe decoded API path: {path!r}")
         for seg in candidate.split("/"):
             base_seg = seg.split(";", 1)[0]
@@ -688,7 +691,7 @@ def _validate_api_path(path: str) -> str:
     else:
         if unquote(candidate) != candidate:
             raise JiraApiError(f"Refusing excessively percent-encoded API path: {path!r}")
-    if "\\" in candidate or _has_disallowed_unicode_ctrl(candidate):
+    if "\\" in candidate or _has_disallowed_unicode_ctrl(candidate) or any(ch.isspace() or 0xD800 <= ord(ch) <= 0xDFFF for ch in candidate):
         raise JiraApiError(f"Refusing unsafe decoded API path: {path!r}")
     for seg in candidate.split("/"):
         base_seg = seg.split(";", 1)[0]
@@ -776,7 +779,7 @@ class JiraClient:
         auth_mode: str = "basic",
     ) -> None:
         self._transport = transport
-        uses_proxy = (transport is None) and bool(_proxy_url_for_target(site_url))
+        uses_proxy = (transport is None) and bool(_proxy_url_for_target((site_url or "").strip()))
         self.site_url = _validate_site_url(site_url, resolve_dns=(transport is None and not uses_proxy))
         self.max_retries = max_retries
         self._sleep = sleep_fn

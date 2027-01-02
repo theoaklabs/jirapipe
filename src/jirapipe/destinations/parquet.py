@@ -656,7 +656,7 @@ class ParquetDestination:
             self._staging_dir.mkdir(parents=True, exist_ok=True)
         self._chunk_seq += 1
         chunk_path = self._staging_dir / f"chunk-{self._chunk_seq:06d}.parquet"
-        table = rows_to_aligned_arrow_table(rows)
+        table = rows_to_aligned_arrow_table(rows, pk=pk)
         pq.write_table(table, chunk_path, compression="snappy")
         _, paths = self._staged_targets.setdefault(rel_target, (pk, []))
         paths.append(chunk_path)

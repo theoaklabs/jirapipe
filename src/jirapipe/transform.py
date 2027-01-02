@@ -223,6 +223,56 @@ def _hash_pii(val: str | None, salt: str) -> str | None:
     return f"pii_{digest}"
 
 
+def _redact_wiki_account_ids(text: str, salt: str) -> str:
+    """Strictly O(n) single-pass scanner for [~accountid:...] including nested/unclosed openings."""
+    low = text.lower()
+    marker = "[~accountid:"
+    mlen = len(marker)
+    if marker not in low:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    cached_close = -2
+    pending_open: int | None = None
+    while pos < n:
+        idx = pending_open if pending_open is not None else low.find(marker, pos)
+        pending_open = None
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        body_start = idx + mlen
+        if cached_close == -2 or (cached_close != -1 and cached_close < body_start):
+            cached_close = text.find("]", body_start)
+        if cached_close == -1:
+            out.append(text[pos:])
+            break
+        next_open = low.find(marker, body_start)
+        if next_open != -1 and next_open < cached_close:
+            body_end = next_open
+            is_nested = True
+        else:
+            body_end = cached_close
+            is_nested = False
+        raw_body = text[body_start:body_end]
+        l_stripped = raw_body.lstrip(" \t")
+        lead_ws = raw_body[: len(raw_body) - len(l_stripped)]
+        core = l_stripped.rstrip(" \t")
+        trail_ws = l_stripped[len(core) :]
+        out.append(text[pos:body_start])
+        if not core or _PII_HASH_RE.match(core):
+            out.append(raw_body)
+        else:
+            out.append(f"{lead_ws}{_hash_pii(core, salt)}{trail_ws}")
+        if is_nested:
+            pos = next_open
+            pending_open = next_open
+        else:
+            out.append("]")
+            pos = cached_close + 1
+    return "".join(out)
+
+
 def _redact_url_account_id(url: str, salt: str) -> str:
     def _sub_qs(m: re.Match[str]) -> str:
         val = m.group(2)
@@ -230,23 +280,15 @@ def _redact_url_account_id(url: str, salt: str) -> str:
             return m.group(0)
         return f"{m.group(1)}{_hash_pii(val, salt)}"
 
-    def _sub_wiki(m: re.Match[str]) -> str:
-        raw_body = m.group(2)
-        l_stripped = raw_body.lstrip(" \t")
-        lead_ws = raw_body[: len(raw_body) - len(l_stripped)]
-        core = l_stripped.rstrip(" \t")
-        trail_ws = l_stripped[len(core) :]
-        if not core or _PII_HASH_RE.match(core):
-            return m.group(0)
-        return f"{m.group(1)}{lead_ws}{_hash_pii(core, salt)}{trail_ws}{m.group(3)}"
-
     scrubbed = _ACCOUNT_ID_QS_RE.sub(_sub_qs, url)
-    scrubbed = _WIKI_ACCOUNT_ID_RE.sub(_sub_wiki, scrubbed)
+    scrubbed = _redact_wiki_account_ids(scrubbed, salt)
     if "%" in scrubbed:
         decoded = _bounded_unquote(scrubbed)
-        if decoded != scrubbed and (_ACCOUNT_ID_QS_RE.search(decoded) or _WIKI_ACCOUNT_ID_RE.search(decoded)):
+        if decoded != scrubbed and (
+            _ACCOUNT_ID_QS_RE.search(decoded) or "[~accountid:" in decoded.lower()
+        ):
             scrubbed = _ACCOUNT_ID_QS_RE.sub(_sub_qs, decoded)
-            scrubbed = _WIKI_ACCOUNT_ID_RE.sub(_sub_wiki, scrubbed)
+            scrubbed = _redact_wiki_account_ids(scrubbed, salt)
     return scrubbed
 
 
@@ -572,7 +614,14 @@ def parse_jira_timestamp(raw: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return (
+            datetime.min.replace(tzinfo=timezone.utc)
+            if dt.year == 1
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
 
 
 def extract_adf_text(
@@ -639,11 +688,17 @@ def extract_adf_text(
             elif ntype == "status":
                 status_txt = _dict_get_clean(attrs, "text")
                 if status_txt:
-                    parts.append(_clean_json_str(_safe_str(status_txt)))
+                    if isinstance(status_txt, (bytes, bytearray)):
+                        parts.append(_bytes_to_clean_pii_str(bytes(status_txt), pii_salt))
+                    else:
+                        parts.append(_clean_json_str(_safe_str(status_txt)))
             elif ntype == "emoji":
                 emoji_txt = _dict_get_clean(attrs, "text") or _dict_get_clean(attrs, "shortName")
                 if emoji_txt:
-                    parts.append(_clean_json_str(_safe_str(emoji_txt)))
+                    if isinstance(emoji_txt, (bytes, bytearray)):
+                        parts.append(_bytes_to_clean_pii_str(bytes(emoji_txt), pii_salt))
+                    else:
+                        parts.append(_clean_json_str(_safe_str(emoji_txt)))
             elif ntype == "date":
                 ts = _dict_get_clean(attrs, "timestamp")
                 if ts is not None:
@@ -766,16 +821,33 @@ def _normalize_customfield_raw(
                 bool(child_low_keys & _USER_LIKE_DICT_KEYS)
                 or _has_user_self_url(child_obj)
             )
-            parent_str = str(_strip_nul(_safe_str(value["value"])))
-            child_str = str(_strip_nul(_safe_str(child_obj["value"])))
-            if (is_user_like or child_is_user_like) and pii_salt:
+            parent_raw = value["value"]
+            child_raw = child_obj["value"]
+            use_user_hash = (is_user_like or child_is_user_like) and bool(pii_salt)
+            if isinstance(parent_raw, (bytes, bytearray)):
+                parent_str = (
+                    _clean_json_str(_encode_bytes_for_json(bytes(parent_raw)))
+                    if use_user_hash
+                    else _bytes_to_clean_pii_str(bytes(parent_raw), pii_salt)
+                )
+            else:
+                parent_str = str(_strip_nul(_safe_str(parent_raw)))
+            if isinstance(child_raw, (bytes, bytearray)):
+                child_str = (
+                    _clean_json_str(_encode_bytes_for_json(bytes(child_raw)))
+                    if use_user_hash
+                    else _bytes_to_clean_pii_str(bytes(child_raw), pii_salt)
+                )
+            else:
+                child_str = str(_strip_nul(_safe_str(child_raw)))
+            if use_user_hash and pii_salt:
                 p_out = str(_hash_pii(parent_str, pii_salt)) if parent_str else parent_str
                 c_out = str(_hash_pii(child_str, pii_salt)) if child_str else child_str
                 return f"{p_out} - {c_out}"
             if pii_salt:
-                if _has_account_id_param(parent_str):
+                if not isinstance(parent_raw, (bytes, bytearray)) and _has_account_id_param(parent_str):
                     parent_str = _redact_url_account_id(parent_str, pii_salt)
-                if _has_account_id_param(child_str):
+                if not isinstance(child_raw, (bytes, bytearray)) and _has_account_id_param(child_str):
                     child_str = _redact_url_account_id(child_str, pii_salt)
             return f"{parent_str} - {child_str}"
         for key in ("value", "name", "displayName", "key", "id"):
@@ -1353,7 +1425,9 @@ def transform_issue_batch(
         elif isinstance(raw_summary, (bytes, bytearray)):
             summary_out = _bytes_to_clean_pii_str(bytes(raw_summary), active_salt)
         elif isinstance(raw_summary, (dict, list, tuple)):
-            summary_out = _redact_nested_pii(raw_summary, active_salt) if active_salt else raw_summary
+            summary_out = _sanitize_json_value(
+                _redact_nested_pii(raw_summary, active_salt) if active_salt else raw_summary
+            )
         else:
             s_clean = _strip_nul(raw_summary)
             summary_out = (

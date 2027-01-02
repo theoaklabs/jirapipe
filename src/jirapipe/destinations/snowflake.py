@@ -727,14 +727,12 @@ class SnowflakeDestination:
         def _get_ci(r: dict[str, Any], col: str) -> Any:
             col_low = col.lower()
             is_pk_col = col_low == pk.lower()
-            if is_pk_col and pk in r and _is_nonempty_pk_val(r[pk]):
-                return r[pk]
-            if col in r:
+            if is_pk_col:
+                if pk in r and _is_nonempty_pk_val(r[pk]):
+                    return r[pk]
+            elif col in r:
                 v = r[col]
-                if is_pk_col:
-                    if _is_nonempty_pk_val(v):
-                        return v
-                elif v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
+                if v is not None and (not isinstance(v, str) or _clean_json_str(v).strip() != ""):
                     return v
             fallback = r.get(col)
             for k, v in r.items():
