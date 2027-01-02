@@ -322,15 +322,13 @@ class S3ParquetDestination:
             "last_run_issues": synced_issues,
         }
         if metadata:
-            since_days_val = metadata.get("since_days")
-            if since_days_val is not None and (
-                isinstance(since_days_val, bool) or not isinstance(since_days_val, int)
-            ):
-                raise ValueError("since_days metadata must be an integer.")
             for k, v in metadata.items():
                 clean_k = _clean_json_str(_safe_str(k))
-                if clean_k and clean_k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[clean_k] = _sanitize_json_value(v)
+                if not clean_k or clean_k in {"watermark_utc", "updated_at", "last_run_issues"}:
+                    continue
+                if clean_k == "since_days" and v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                    raise ValueError("since_days metadata must be an integer.")
+                entry[clean_k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         obj_path = self._object_path("_jirapipe_state.json")
         if not isinstance(self.fs, pafs.S3FileSystem):

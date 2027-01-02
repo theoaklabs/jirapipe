@@ -25,6 +25,8 @@ from jirapipe.transform import (
 _PG_SCHEMA_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _PG_STRICT_INT_RE = re.compile(r"\A([+-]?)([0-9]+)\Z", re.ASCII)
 _PG_STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
+_PG_REAL_MAX = 3.4028234663852886e38
+_PG_NUMERIC_INT_MAX = 10**131072
 _PG_BIGINT_MIN = -(1 << 63)
 _PG_BIGINT_MAX = (1 << 63) - 1
 _PG_MULTI_WORD_TYPES = (
@@ -426,7 +428,7 @@ class PostgresDestination:
                         WHERE source_key = %s
                         """
                     ).format(sql.Identifier(self.schema)),
-                    (_clean_json_str(str(source_key)),),
+                    (_clean_json_str(_safe_str(source_key)),),
                 )
                 row = cur.fetchone()
                 if not row:
@@ -452,7 +454,7 @@ class PostgresDestination:
                     sql.SQL("SELECT watermark_utc FROM {}._jirapipe_state WHERE source_key = %s").format(
                         sql.Identifier(self.schema)
                     ),
-                    (_clean_json_str(str(source_key)),),
+                    (_clean_json_str(_safe_str(source_key)),),
                 )
                 row = cur.fetchone()
                 if not row or row[0] is None:
@@ -827,6 +829,37 @@ class PostgresDestination:
                                 val = None
                         else:
                             val = None
+                    elif pg_type == "REAL" and not isinstance(val, str):
+                        if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+                            val = None
+                        else:
+                            try:
+                                fval = float(val)
+                                val = fval if (math.isfinite(fval) and abs(fval) <= _PG_REAL_MAX) else None
+                            except OverflowError:
+                                val = None
+                    elif pg_type == "DOUBLE PRECISION" and not isinstance(val, str):
+                        if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+                            val = None
+                        else:
+                            try:
+                                fval = float(val)
+                                val = fval if math.isfinite(fval) else None
+                            except OverflowError:
+                                val = None
+                    elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, Decimal):
+                        val = val if _is_valid_pg_json_decimal(val) else None
+                    elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, int) and not isinstance(val, bool):
+                        if val.bit_length() >= 435412 and abs(val) >= _PG_NUMERIC_INT_MAX:
+                            val = None
+                    elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, float):
+                        if math.isfinite(val):
+                            dval = Decimal(str(val))
+                            val = dval if _is_valid_pg_json_decimal(dval) else None
+                        else:
+                            val = None
+                    elif pg_type in {"NUMERIC", "DECIMAL"} and not isinstance(val, str):
+                        val = None
                     elif pg_type in {"REAL", "DOUBLE PRECISION"} and isinstance(val, str):
                         s_val = val.strip()
                         if not s_val or "_" in s_val:
@@ -834,11 +867,10 @@ class PostgresDestination:
                         else:
                             try:
                                 fval = float(s_val)
-                                val = fval if math.isfinite(fval) else None
+                                in_rng = (abs(fval) <= _PG_REAL_MAX) if pg_type == "REAL" else True
+                                val = fval if (math.isfinite(fval) and in_rng) else None
                             except (ValueError, OverflowError):
                                 val = None
-                    elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, Decimal):
-                        val = val if _is_valid_pg_json_decimal(val) else None
                     elif pg_type in {"NUMERIC", "DECIMAL"} and isinstance(val, str):
                         s_val = val.strip()
                         if not s_val or "_" in s_val or not s_val.isascii():
@@ -849,6 +881,8 @@ class PostgresDestination:
                                 val = dval if _is_valid_pg_json_decimal(dval) else None
                             except (InvalidOperation, ValueError):
                                 val = None
+                    elif pg_type == "BOOLEAN" and not isinstance(val, (bool, int, str)):
+                        val = None
                     elif pg_type == "BOOLEAN" and isinstance(val, str):
                         low = val.strip().lower()
                         if low in {"true", "1", "yes"}:
@@ -859,6 +893,8 @@ class PostgresDestination:
                             val = None
                     elif pg_type == "BOOLEAN" and isinstance(val, int) and not isinstance(val, bool):
                         val = bool(val) if val in (0, 1) else None
+                    elif pg_type == "DATE" and not isinstance(val, (date, datetime, str)):
+                        val = None
                     elif pg_type == "DATE" and isinstance(val, str):
                         cand = val.strip()
                         if _PG_STRICT_DATE_RE.match(cand):
@@ -869,6 +905,11 @@ class PostgresDestination:
                                 val = None
                         else:
                             val = None
+                    elif (
+                        pg_type in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ", "TIMESTAMP WITHOUT TIME ZONE"}
+                        and not isinstance(val, (datetime, date, str))
+                    ):
+                        val = None
                     elif (
                         pg_type in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ", "TIMESTAMP WITHOUT TIME ZONE"}
                         and isinstance(val, str)

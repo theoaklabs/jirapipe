@@ -18,6 +18,7 @@ from jirapipe.license import LicenseEntitlements
 from jirapipe.transform import (
     SyncBatch,
     _clean_json_str,
+    _safe_str,
     select_promoted_custom_fields,
     transform_issue_batch,
 )
@@ -61,7 +62,18 @@ def validate_project_keys(projects: list[str] | None) -> list[str]:
 
 
 def _extract_site_host(source_key: str) -> str:
-    prefix = source_key.split("::", 1)[0].strip()
+    s = source_key.strip()
+    if not s:
+        return ""
+    if s.startswith(("https://[", "http://[", "[")):
+        bracket_end = s.find("]")
+        if bracket_end == -1:
+            return ""
+        tail = s[bracket_end + 1 :]
+        sep_idx = tail.find("::")
+        prefix = s[: bracket_end + 1 + sep_idx] if sep_idx != -1 else s
+    else:
+        prefix = s.split("::", 1)[0].strip()
     if not prefix:
         return ""
     try:
@@ -423,9 +435,9 @@ def run_sync(
 
     for issue in client.iter_issues_jql(jql, expand_changelog=want_history, page_size=min(100, batch_size)):
         raw_id = issue.get("id")
-        clean_id = _clean_json_str(str(raw_id)).strip() if raw_id is not None else ""
+        clean_id = _clean_json_str(_safe_str(raw_id)).strip() if raw_id is not None else ""
         raw_key = issue.get("key")
-        clean_key = _clean_json_str(str(raw_key)).strip() if raw_key is not None else ""
+        clean_key = _clean_json_str(_safe_str(raw_key)).strip() if raw_key is not None else ""
         issue_id_str = clean_id if clean_id else clean_key
         if entitlements.max_issues is not None:
             if has_id_tracker:

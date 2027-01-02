@@ -77,7 +77,7 @@ def _extract_pk_ci(row: dict[str, Any], pk: str) -> str:
             return exact
     pk_low = pk.lower()
     for k, v in row.items():
-        if str(k).lower() == pk_low:
+        if _safe_str(k).lower() == pk_low:
             cand = _pk_str(v)
             if cand:
                 return cand
@@ -511,15 +511,13 @@ class ParquetDestination:
             "last_run_issues": synced_issues,
         }
         if metadata:
-            since_days_val = metadata.get("since_days")
-            if since_days_val is not None and (
-                isinstance(since_days_val, bool) or not isinstance(since_days_val, int)
-            ):
-                raise ValueError("since_days metadata must be an integer.")
             for k, v in metadata.items():
                 clean_k = _clean_json_str(_safe_str(k))
-                if clean_k and clean_k not in {"watermark_utc", "updated_at", "last_run_issues"}:
-                    entry[clean_k] = _sanitize_json_value(v)
+                if not clean_k or clean_k in {"watermark_utc", "updated_at", "last_run_issues"}:
+                    continue
+                if clean_k == "since_days" and v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                    raise ValueError("since_days metadata must be an integer.")
+                entry[clean_k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))
 

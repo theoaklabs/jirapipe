@@ -114,6 +114,8 @@ def _b64url_decode(segment: str) -> bytes:
 def _extract_host(site_url: str | None) -> str:
     if not isinstance(site_url, str):
         return ""
+    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in site_url):
+        return ""
     raw = site_url.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
         return ""
@@ -132,19 +134,29 @@ def _extract_host(site_url: str | None) -> str:
         return ""
     if parsed.path not in ("", "/"):
         return ""
+    if re.search(r":0\d+$", parsed.netloc):
+        return ""
     try:
         port = parsed.port
     except ValueError:
         return ""
     if port not in (None, 443):
         return ""
-    host = (parsed.hostname or "").rstrip(".").lower()
+    raw_host = (parsed.hostname or "").lower()
+    if raw_host.endswith(".."):
+        return ""
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if not host or any(ch in host for ch in ("\\", "%", ";")):
         return ""
     if ":" not in host:
         try:
-            host = host.encode("idna").decode("ascii").rstrip(".").lower()
+            idna_host = host.encode("idna").decode("ascii").lower()
         except UnicodeError:
+            return ""
+        if idna_host.endswith(".."):
+            return ""
+        host = idna_host[:-1] if idna_host.endswith(".") else idna_host
+        if len(host) > 253:
             return ""
         if not re.match(
             r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z",

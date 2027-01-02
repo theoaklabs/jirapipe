@@ -26,7 +26,7 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
 _PARAM_AUTH_HEADER_RE = re.compile(
-    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|\\+["'])"""
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|\\*["'](?=[^\r\n,}\]\s]))"""
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
@@ -73,17 +73,19 @@ def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int) -> bool:
     if nxt >= end or s[nxt] in "\r\n":
         return True
     sp = nxt
-    sp_limit = min(end, nxt + 4)
+    sp_limit = min(end, nxt + 64)
     while sp < sp_limit and s[sp] in " \t":
         sp += 1
     if sp >= end or s[sp] in "\r\n":
         return True
     ch = s[sp]
+    if ch == "#" and sp > nxt:
+        return True
     if ch in "}]":
         return (sp + 1 >= end) or (s[sp + 1] in ",}]\r\n \t")
     if ch == ",":
         k = sp + 1
-        lim = min(end, k + 64)
+        lim = min(end, k + 256)
         while k < lim and s[k] in " \t":
             k += 1
         if k >= end or s[k] in "}]\r\n":
@@ -97,7 +99,7 @@ def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int) -> bool:
                 k += 1
                 while k < lim and s[k] in " \t":
                     k += 1
-                return k < lim and s[k] == ":"
+                return k >= end or s[k] in (":", ",", "]", "}", "\r", "\n")
             return False
         key_start = k
         while k < lim and (s[k].isalnum() or s[k] in "_.-"):
@@ -105,7 +107,7 @@ def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int) -> bool:
         if k > key_start:
             while k < lim and s[k] in " \t":
                 k += 1
-            return k < lim and s[k] == ":"
+            return k < lim and s[k] == ":" and (k + 1 >= end or s[k + 1] in " \t\r\n,}]")
         return False
     return False
 
@@ -232,9 +234,9 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                 out.append("***")
             pos = i
     return "".join(out)
-_YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S+|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
-_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!\S+|&\S+)(?:\s+|$))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]]+|&[^\s,}\]]+)(?:[ \t]+|$))+")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
+_YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!\S*|&\S+)(?:\s+|$))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]]*|&[^\s,}\]]+)(?:[ \t\r\n]+|(?=[,}\]]|$)))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -324,7 +326,8 @@ def _redact_param_auth_headers(text: str) -> str:
             if end > m.end() and text[end - 1] == "}" and "{" not in text[m.end() : end]:
                 end -= 1
 
-        out.append("***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else " ***")
+        if end > m.end():
+            out.append("***" if prefix.endswith((" ", "\t", "\n", "\r", '"', "'")) else " ***")
         pos = end
     return "".join(out)
 

@@ -82,7 +82,7 @@ def _serialize_sf_number(val: Any, p: int, s: int) -> int | Decimal | None:
         except (InvalidOperation, ValueError):
             return None
     else:
-        s_val = str(val).strip()
+        s_val = _safe_str(val).strip()
         if not s_val or len(s_val) > 100 or "_" in s_val or not s_val.isascii():
             return None
         try:
@@ -578,7 +578,7 @@ class SnowflakeDestination:
                 WHERE "SOURCE_KEY" = %s
                 LIMIT 1
                 """,
-                (_clean_json_str(str(source_key)),),
+                (_clean_json_str(_safe_str(source_key)),),
             )
             row = cur.fetchone()
             if not row:
@@ -602,7 +602,7 @@ class SnowflakeDestination:
         try:
             cur.execute(
                 f'SELECT "WATERMARK_UTC" FROM {self._fq("_JIRAPIPE_STATE")} WHERE "SOURCE_KEY" = %s LIMIT 1',
-                (_clean_json_str(str(source_key)),),
+                (_clean_json_str(_safe_str(source_key)),),
             )
             row = cur.fetchone()
             if not row or not row[0]:
@@ -610,7 +610,7 @@ class SnowflakeDestination:
             val = row[0]
             if isinstance(val, datetime):
                 return _normalize_utc(val)
-            return parse_jira_timestamp(str(val))
+            return parse_jira_timestamp(_safe_str(val))
         finally:
             cur.close()
 

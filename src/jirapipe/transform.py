@@ -47,7 +47,17 @@ _USER_CONTAINER_KEYS = frozenset({
 
 def _has_account_id_param(s: str) -> bool:
     low = s.lower()
-    return "accountid=" in low or "accountid%3d" in low
+    return any(
+        tok in low
+        for tok in (
+            "accountid=",
+            "accountid%3d",
+            "accountid%253d",
+            "[~accountid:",
+            "account%49d",
+            "account%69d",
+        )
+    )
 
 
 def _has_user_self_url(d: dict[str, Any]) -> bool:
@@ -65,7 +75,11 @@ def _clean_json_str(s: str) -> str:
         return s
     cleaned = s.replace("\x00", "")
     return _SURROGATE_RE.sub("\ufffd", cleaned)
-_ACCOUNT_ID_QS_RE = re.compile(r"(accountId(?:=|%3D))((?:(?!%26)[^&\s])+)", re.IGNORECASE)
+_ACCOUNT_ID_QS_RE = re.compile(
+    r"(account(?:id|%49d|%69d)(?:=|%3d|%253d))((?:(?!(?:%26|%2526))[^&\s])+)",
+    re.IGNORECASE,
+)
+_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:)([^\]\s]+)(\])", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
 _MAX_SAFE_STR_INT_BITS = 14280
@@ -158,9 +172,13 @@ def _hash_pii(val: str | None, salt: str) -> str | None:
 
 
 def _redact_url_account_id(url: str, salt: str) -> str:
-    return _ACCOUNT_ID_QS_RE.sub(
+    scrubbed = _ACCOUNT_ID_QS_RE.sub(
         lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}",
         url,
+    )
+    return _WIKI_ACCOUNT_ID_RE.sub(
+        lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}{m.group(3)}",
+        scrubbed,
     )
 
 
@@ -226,13 +244,21 @@ def _redact_nested_pii(
         out: dict[str, Any] = {}
         for k, v in clean_dict.items():
             low_k = _clean_json_str(_safe_str(k)).lower()
-            child_user_ctx = low_k in _USER_CONTAINER_KEYS
+            child_user_ctx = _in_user_context or (low_k in _USER_CONTAINER_KEYS)
             if is_mention and low_k == "attrs" and isinstance(v, dict):
                 out_attrs: dict[str, Any] = {}
                 for ak, av in v.items():
                     ak_clean = _clean_json_str(_safe_str(ak))
                     ak_low = ak_clean.lower()
-                    av_clean = _clean_json_str(av) if isinstance(av, str) else av
+                    av_clean = (
+                        _clean_json_str(av)
+                        if isinstance(av, str)
+                        else (
+                            _clean_json_str(_encode_bytes_for_json(bytes(av)))
+                            if isinstance(av, (bytes, bytearray))
+                            else av
+                        )
+                    )
                     if ak_low in {"text", "id", "localid"} and isinstance(av_clean, str) and av_clean:
                         out_attrs[ak_clean] = _hash_pii(av_clean, salt)
                     elif ak_low in _NESTED_PII_KEYS and isinstance(av_clean, str) and av_clean:
@@ -261,7 +287,11 @@ def _redact_nested_pii(
                             uk: (
                                 _redact_url_account_id(_clean_json_str(uv), salt)
                                 if isinstance(uv, str)
-                                else _redact_nested_pii(uv, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                                else (
+                                    _redact_url_account_id(_clean_json_str(_encode_bytes_for_json(bytes(uv))), salt)
+                                    if isinstance(uv, (bytes, bytearray))
+                                    else _redact_nested_pii(uv, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                                )
                             )
                             for uk, uv in av.items()
                         }
@@ -277,10 +307,16 @@ def _redact_nested_pii(
             elif (
                 low_k in _NESTED_PII_KEYS
                 and (low_k not in _GENERIC_USER_OBJECT_KEYS or dict_is_user_like)
-                and isinstance(v, str)
-                and _clean_json_str(v)
+                and isinstance(v, (str, bytes, bytearray))
+                and (
+                    v_str := (
+                        _clean_json_str(v)
+                        if isinstance(v, str)
+                        else _clean_json_str(_encode_bytes_for_json(bytes(v)))
+                    )
+                )
             ):
-                out[k] = _hash_pii(_clean_json_str(v), salt)
+                out[k] = _hash_pii(v_str, salt)
             elif (
                 low_k in _NESTED_PII_KEYS
                 and (low_k not in _GENERIC_USER_OBJECT_KEYS or dict_is_user_like)
@@ -302,14 +338,28 @@ def _redact_nested_pii(
                     )
                     for item in v
                 ]
-            elif low_k == "self" and isinstance(v, str) and _has_account_id_param(_clean_json_str(v)):
-                out[k] = _redact_url_account_id(_clean_json_str(v), salt)
+            elif (
+                low_k == "self"
+                and isinstance(v, (str, bytes, bytearray))
+                and _has_account_id_param(
+                    self_str := (
+                        _clean_json_str(v)
+                        if isinstance(v, str)
+                        else _clean_json_str(_encode_bytes_for_json(bytes(v)))
+                    )
+                )
+            ):
+                out[k] = _redact_url_account_id(self_str, salt)
             elif low_k == "avatarurls" and isinstance(v, dict):
                 out[k] = {
                     ak: (
                         _redact_url_account_id(_clean_json_str(av), salt)
                         if isinstance(av, str)
-                        else _redact_nested_pii(av, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                        else (
+                            _redact_url_account_id(_clean_json_str(_encode_bytes_for_json(bytes(av))), salt)
+                            if isinstance(av, (bytes, bytearray))
+                            else _redact_nested_pii(av, salt, _depth=_depth + 1, _max_depth=_max_depth)
+                        )
                     )
                     for ak, av in v.items()
                 }
@@ -333,6 +383,11 @@ def _redact_nested_pii(
             )
             for item in val
         ]
+    if isinstance(val, (bytes, bytearray)):
+        clean_b = _clean_json_str(_encode_bytes_for_json(bytes(val)))
+        if _has_account_id_param(clean_b):
+            return _redact_url_account_id(clean_b, salt)
+        return clean_b
     if isinstance(val, str):
         clean_val = _clean_json_str(val)
         if _has_account_id_param(clean_val):
@@ -414,7 +469,7 @@ def select_promoted_custom_fields(
         if not isinstance(meta, dict):
             continue
         raw_fid = meta.get("id")
-        fid = _clean_json_str(raw_fid) if isinstance(raw_fid, str) else str(raw_fid or "")
+        fid = _clean_json_str(raw_fid) if isinstance(raw_fid, str) else _safe_str(raw_fid or "")
         if CUSTOMFIELD_COL_RE.match(fid):
             candidates.add(fid)
     if extra_fids:
@@ -422,7 +477,11 @@ def select_promoted_custom_fields(
             if CUSTOMFIELD_COL_RE.match(fid):
                 candidates.add(fid)
 
-    ordered = sorted(candidates, key=lambda f: int(f.split("_", 1)[1]))
+    def _cf_sort_key(fid: str) -> tuple[int, str]:
+        digits = fid.split("_", 1)[1].lstrip("0") or "0"
+        return (len(digits), digits)
+
+    ordered = sorted(candidates, key=_cf_sort_key)
     return set(ordered[:max_custom_field_columns])
 
 
@@ -475,7 +534,7 @@ def extract_adf_text(
             attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
             raw_text = _dict_get_clean(cur, "text")
             if ntype == "text" and raw_text is not None:
-                cleaned_txt = _clean_json_str(str(raw_text))
+                cleaned_txt = _clean_json_str(_safe_str(raw_text))
                 if pii_salt and _has_account_id_param(cleaned_txt):
                     cleaned_txt = _redact_url_account_id(cleaned_txt, pii_salt)
                 parts.append(cleaned_txt)
@@ -484,23 +543,23 @@ def extract_adf_text(
             elif ntype == "mention":
                 mention_txt = _dict_get_clean(attrs, "text")
                 if mention_txt:
-                    cleaned = _clean_json_str(str(mention_txt))
+                    cleaned = _clean_json_str(_safe_str(mention_txt))
                     parts.append(str(_hash_pii(cleaned, pii_salt)) if pii_salt else cleaned)
             elif ntype == "inlineCard":
                 card_url = _dict_get_clean(attrs, "url")
                 if card_url:
-                    cleaned_url = _clean_json_str(str(card_url))
+                    cleaned_url = _clean_json_str(_safe_str(card_url))
                     if pii_salt and _has_account_id_param(cleaned_url):
                         cleaned_url = _redact_url_account_id(cleaned_url, pii_salt)
                     parts.append(cleaned_url)
             elif ntype == "status":
                 status_txt = _dict_get_clean(attrs, "text")
                 if status_txt:
-                    parts.append(_clean_json_str(str(status_txt)))
+                    parts.append(_clean_json_str(_safe_str(status_txt)))
             elif ntype == "emoji":
                 emoji_txt = _dict_get_clean(attrs, "text") or _dict_get_clean(attrs, "shortName")
                 if emoji_txt:
-                    parts.append(_clean_json_str(str(emoji_txt)))
+                    parts.append(_clean_json_str(_safe_str(emoji_txt)))
             elif ntype == "date":
                 ts = _dict_get_clean(attrs, "timestamp")
                 if ts is not None:
@@ -509,7 +568,7 @@ def extract_adf_text(
                         dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
                         parts.append(dt.date().isoformat())
                     except (TypeError, ValueError, OSError, OverflowError):
-                        parts.append(_clean_json_str(str(ts)))
+                        parts.append(_clean_json_str(_safe_str(ts)))
             raw_content = _dict_get_clean(cur, "content")
             if isinstance(raw_content, (list, tuple)):
                 for child in raw_content:
@@ -537,7 +596,7 @@ def find_sprint_field_id(fields_meta: list[dict[str, Any]]) -> str:
         clean_custom = _clean_json_str(raw_custom) if isinstance(raw_custom, str) else raw_custom
         if clean_custom == "com.pyxis.greenhopper.jira:gh-sprint":
             raw_fid = meta.get("id")
-            fid = _clean_json_str(raw_fid) if isinstance(raw_fid, str) else str(raw_fid or "")
+            fid = _clean_json_str(raw_fid) if isinstance(raw_fid, str) else _safe_str(raw_fid or "")
             if fid:
                 return fid
     return "customfield_10020"
@@ -553,7 +612,7 @@ def extract_custom_fields_catalog(
         if not isinstance(meta, dict):
             continue
         raw_field_id = meta.get("id")
-        field_id = _clean_json_str(raw_field_id) if isinstance(raw_field_id, str) else str(raw_field_id or "")
+        field_id = _clean_json_str(raw_field_id) if isinstance(raw_field_id, str) else _safe_str(raw_field_id or "")
         if not field_id:
             continue
         is_custom = bool(meta.get("custom")) or field_id.startswith("customfield_")
@@ -591,6 +650,8 @@ def _normalize_customfield_raw(
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
+    if isinstance(value, (bytes, bytearray)):
+        value = _encode_bytes_for_json(bytes(value))
     if isinstance(value, str):
         cleaned = _clean_json_str(value)
         if is_user_field and pii_salt and cleaned:
@@ -663,7 +724,7 @@ def _normalize_customfield_raw(
             )
             for item in value
         ]
-    return _strip_nul(str(value))
+    return _strip_nul(_safe_str(value))
 
 
 def normalize_customfield_value(value: Any, *, pii_salt: str | None = None, is_user_field: bool = False) -> Any:
@@ -736,9 +797,9 @@ def reconstruct_field_history(
     creator_name = _strip_nul(creator.get("displayName"))
     if active_salt:
         if creator_id is not None:
-            creator_id = _hash_pii(str(creator_id), active_salt)
+            creator_id = _hash_pii(_safe_str(creator_id), active_salt)
         if creator_name is not None:
-            creator_name = _hash_pii(str(creator_name), active_salt)
+            creator_name = _hash_pii(_safe_str(creator_name), active_salt)
 
     all_free_text = _FREE_TEXT_HISTORY_FIELDS | ({f.lower() for f in free_text_fields} if free_text_fields else set())
     all_pii_fields = _PII_HISTORY_FIELDS | ({f.lower() for f in user_fields} if user_fields else set())
@@ -763,7 +824,7 @@ def reconstruct_field_history(
     anon_histories: list[dict[str, Any]] = []
     for hist in dict_histories:
         raw_id_obj = hist.get("id")
-        raw_id = _strip_nul(str(raw_id_obj)).strip() if raw_id_obj is not None else ""
+        raw_id = _strip_nul(_safe_str(raw_id_obj)).strip() if raw_id_obj is not None else ""
         if raw_id:
             canon_id = _format_history_id_part(raw_id)
             deduped_by_canon[canon_id] = hist
@@ -812,15 +873,15 @@ def reconstruct_field_history(
         raw_items = hist.get("items")
         items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
         for idx, item in enumerate(items):
-            raw_fid = str(_strip_nul(str(item.get("fieldId")))).strip() if item.get("fieldId") is not None else ""
-            raw_fname = str(_strip_nul(str(item.get("field")))).strip() if item.get("field") is not None else ""
+            raw_fid = str(_strip_nul(_safe_str(item.get("fieldId")))).strip() if item.get("fieldId") is not None else ""
+            raw_fname = str(_strip_nul(_safe_str(item.get("field")))).strip() if item.get("field") is not None else ""
             has_field_id = bool(raw_fid)
             field_id = raw_fid or raw_fname or f"unknown_{idx}"
             field_name = raw_fname or field_id
-            from_val = _strip_nul(str(item.get("from"))) if item.get("from") is not None else None
-            from_str = _strip_nul(str(item.get("fromString"))) if item.get("fromString") is not None else None
-            to_val = _strip_nul(str(item.get("to"))) if item.get("to") is not None else None
-            to_str = _strip_nul(str(item.get("toString"))) if item.get("toString") is not None else None
+            from_val = _strip_nul(_safe_str(item.get("from"))) if item.get("from") is not None else None
+            from_str = _strip_nul(_safe_str(item.get("fromString"))) if item.get("fromString") is not None else None
+            to_val = _strip_nul(_safe_str(item.get("to"))) if item.get("to") is not None else None
+            to_str = _strip_nul(_safe_str(item.get("toString"))) if item.get("toString") is not None else None
 
             canon_fid = _canonical_core_field(field_id)
             if canon_fid not in earliest_by_canon:
@@ -1006,7 +1067,7 @@ def transform_issue_batch(
     clean_meta = [m for m in (fields_meta or []) if isinstance(m, dict)]
     sprint_field_id = find_sprint_field_id(clean_meta)
     meta_by_id = {
-        (_clean_json_str(m.get("id")) if isinstance(m.get("id"), str) else str(m.get("id"))): m
+        (_clean_json_str(m.get("id")) if isinstance(m.get("id"), str) else _safe_str(m.get("id"))): m
         for m in clean_meta
         if m.get("id")
     }
@@ -1078,7 +1139,7 @@ def transform_issue_batch(
             for sp in sprint_list:
                 if not isinstance(sp, dict) or sp.get("id") is None:
                     continue
-                sp_id = str(_strip_nul(str(sp["id"]))).strip()
+                sp_id = str(_strip_nul(_safe_str(sp["id"]))).strip()
                 if not sp_id:
                     continue
                 sprint_ids.append(sp_id)
@@ -1223,15 +1284,8 @@ def transform_issue_batch(
             "sprint_id": active_sprint_id,
             "due_date": due_date_out,
             "labels_json": _safe_json_dumps(
-                [
-                    (
-                        _redact_url_account_id(_clean_json_str(lbl), active_salt)
-                        if active_salt and isinstance(lbl, str) and _has_account_id_param(_clean_json_str(lbl))
-                        else lbl
-                    )
-                    for lbl in (fields.get("labels") or [])
-                ]
-                if isinstance(fields.get("labels"), (list, tuple))
+                _redact_nested_pii(fields.get("labels") or [], active_salt)
+                if active_salt
                 else (fields.get("labels") or [])
             ),
             "custom_fields_json": _safe_json_dumps(custom_map, separators=(",", ":"), sort_keys=True),
@@ -1263,7 +1317,7 @@ def transform_issue_batch(
         for wl in worklogs:
             if not isinstance(wl, dict):
                 continue
-            wl_id = str(_strip_nul(str(wl.get("id") if wl.get("id") is not None else ""))).strip()
+            wl_id = str(_strip_nul(_safe_str(wl.get("id") if wl.get("id") is not None else ""))).strip()
             if not wl_id:
                 continue
             wl_author = wl.get("author") if isinstance(wl.get("author"), dict) else {}
@@ -1302,15 +1356,15 @@ def transform_issue_batch(
                     continue
                 raw_sla_id = sla.get("id")
                 if raw_sla_id is not None:
-                    real_id = str(_strip_nul(str(raw_sla_id))).strip()
+                    real_id = str(_strip_nul(_safe_str(raw_sla_id))).strip()
                     if real_id:
                         used_sla_ids.add(real_id)
             for sla_idx, sla in enumerate(slas):
                 if not isinstance(sla, dict):
                     continue
                 raw_sla_id = sla.get("id")
-                real_id = str(_strip_nul(str(raw_sla_id))).strip() if raw_sla_id is not None else ""
-                raw_name = str(_strip_nul(str(sla.get("name")))).strip() if sla.get("name") is not None else ""
+                real_id = str(_strip_nul(_safe_str(raw_sla_id))).strip() if raw_sla_id is not None else ""
+                raw_name = str(_strip_nul(_safe_str(sla.get("name")))).strip() if sla.get("name") is not None else ""
                 if real_id:
                     sla_id = real_id
                 elif raw_name:

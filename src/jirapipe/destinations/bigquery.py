@@ -85,7 +85,7 @@ def _serialize_bq_numeric(
         except (InvalidOperation, ValueError):
             return None
     else:
-        s_val = str(val).strip()
+        s_val = _safe_str(val).strip()
         if not s_val or len(s_val) > 100 or "_" in s_val or not s_val.isascii():
             return None
         try:
@@ -296,7 +296,7 @@ def _escape_bq_ident(name: str) -> str:
 
 
 def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaField]) -> dict[str, Any]:
-    lower_row = {str(k).lower(): v for k, v in row.items()}
+    lower_row = {_safe_str(k).lower(): v for k, v in row.items()}
     out: dict[str, Any] = {}
     for sf in schema_fields:
         if sf.name in row:
@@ -352,6 +352,8 @@ def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaFi
             )
         elif ftype == "FLOAT64":
             if isinstance(val, (bool, bytes, bytearray)):
+                out[sf.name] = None
+            elif isinstance(val, str) and "_" in val:
                 out[sf.name] = None
             else:
                 try:
@@ -554,7 +556,7 @@ class BigQueryDestination:
             LIMIT 1
         """
         job_config = bigquery.QueryJobConfig(
-            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", _clean_json_str(str(source_key)))]
+            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", _clean_json_str(_safe_str(source_key)))]
         )
         rows = list(self._query(sql, job_config=job_config).result())
         if not rows:
@@ -580,7 +582,7 @@ class BigQueryDestination:
             LIMIT 1
         """
         job_config = bigquery.QueryJobConfig(
-            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", _clean_json_str(str(source_key)))]
+            query_parameters=[bigquery.ScalarQueryParameter("source_key", "STRING", _clean_json_str(_safe_str(source_key)))]
         )
         rows = list(self._query(sql, job_config=job_config).result())
         if not rows:
@@ -588,7 +590,7 @@ class BigQueryDestination:
         val = rows[0]["watermark_utc"]
         if isinstance(val, datetime):
             return _normalize_utc(val)
-        return parse_jira_timestamp(str(val))
+        return parse_jira_timestamp(_safe_str(val))
 
     def save_watermark(
         self,

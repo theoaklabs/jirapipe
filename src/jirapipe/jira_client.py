@@ -24,7 +24,7 @@ import httpcore
 import httpx
 
 from jirapipe import __version__
-from jirapipe.transform import _clean_json_str
+from jirapipe.transform import _clean_json_str, _safe_str
 
 _CLOUD_ID_RE = re.compile(r"\A[a-zA-Z0-9-]{8,128}\Z")
 _NUMERIC_LABEL_RE = re.compile(r"\A(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)\Z")
@@ -68,6 +68,9 @@ def _validate_cloud_id(cloud_id: str) -> str:
     return cleaned
 
 
+_DEPRECATED_6TO4_RELAY_NET = ipaddress.IPv4Network("192.88.99.0/24")
+
+
 def _check_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, label: str) -> None:
     target: ipaddress.IPv4Address | ipaddress.IPv6Address = getattr(ip, "ipv4_mapped", None) or ip
     if isinstance(target, ipaddress.IPv6Address):
@@ -77,6 +80,8 @@ def _check_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, label: s
         if target in _SIXTOFOUR_NET and target.sixtofour is not None:
             _check_global_ip(target.sixtofour, label)
             return
+    if isinstance(target, ipaddress.IPv4Address) and target in _DEPRECATED_6TO4_RELAY_NET:
+        raise ValueError(f"Jira site_url IP address '{label}' is not permitted.")
     if (
         not target.is_global
         or target.is_private
@@ -240,6 +245,8 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
         raw = os.environ.get(key)
         if not raw or not raw.strip():
             continue
+        if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
+            raise ValueError(f"Invalid proxy URL configured in {key}: contains control characters.")
         url = raw.strip()
         if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in url):
             raise ValueError(f"Invalid proxy URL configured in {key}: contains whitespace or control characters.")
@@ -468,7 +475,10 @@ def _proxy_url_for_target(target_url: str) -> str | None:
     rules = _parse_no_proxy_rules(no_proxy)
     if _url_matches_no_proxy_rules(target_url, rules):
         return None
-    parsed = urlparse(target_url)
+    try:
+        parsed = urlparse(target_url)
+    except ValueError:
+        return None
     scheme = parsed.scheme.lower()
     if scheme == "https" and "https" in proxies:
         return proxies["https"]
@@ -513,7 +523,10 @@ def _build_client_transport_kwargs(transport: httpx.BaseTransport | None) -> dic
 
 
 def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
-    raw = (site_url or "").strip()
+    raw_in = site_url or ""
+    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw_in):
+        raise ValueError("Jira site_url must not contain control characters.")
+    raw = raw_in.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
         raise ValueError("Jira site_url must not be empty or contain whitespace.")
     if any(ch in raw for ch in ("\\", "%", ";")):
@@ -530,6 +543,8 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError("Jira site_url must not contain query parameters or fragments.")
     if parsed.path not in ("", "/"):
         raise ValueError("Jira site_url must not include a URL path.")
+    if re.search(r":0\d+$", parsed.netloc):
+        raise ValueError("Jira site_url must not use a leading-zero port.")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -537,7 +552,10 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     if port is not None and port != 443:
         raise ValueError(f"Jira site_url port {port} is not permitted; only HTTPS port 443 is allowed.")
 
-    host = (parsed.hostname or "").rstrip(".").lower()
+    raw_host = (parsed.hostname or "").lower()
+    if raw_host.endswith(".."):
+        raise ValueError("Jira site_url must include a valid hostname.")
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if not host or any(ch in host for ch in ("\\", "%", ";")):
         raise ValueError("Jira site_url must include a valid hostname.")
 
@@ -545,9 +563,14 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     if not is_ipv6:
         # Normalize IDNA/fullwidth dots (e.g. U+3002, U+FF0E) to ASCII BEFORE suffix/IP checks.
         try:
-            host = host.encode("idna").decode("ascii").rstrip(".").lower()
+            idna_host = host.encode("idna").decode("ascii").lower()
         except UnicodeError as exc:
             raise ValueError(f"Jira site_url host '{host}' is not a valid hostname.") from exc
+        if idna_host.endswith(".."):
+            raise ValueError(f"Jira site_url host '{host}' is not a valid hostname.")
+        host = idna_host[:-1] if idna_host.endswith(".") else idna_host
+        if len(host) > 253:
+            raise ValueError(f"Jira site_url host '{host}' exceeds maximum hostname length.")
         if any(ord(ch) < 32 or ch.isspace() for ch in host):
             raise ValueError(f"Jira site_url host '{host}' contains invalid characters.")
 
@@ -654,15 +677,18 @@ def _validate_api_path(path: str) -> str:
 
 
 def _validate_issue_ref(issue_key: Any) -> str:
-    raw = "" if issue_key is None else str(issue_key).strip()
+    raw_full = "" if issue_key is None else _safe_str(issue_key)
+    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or (0xD800 <= ord(ch) <= 0xDFFF) for ch in raw_full):
+        raise JiraApiError(f"Invalid issue reference: {raw_full!r}")
+    raw = raw_full.strip()
     if (
         not raw
         or raw in (".", "..")
         or "/" in raw
         or "\\" in raw
-        or any(ord(ch) < 32 or (0xD800 <= ord(ch) <= 0xDFFF) for ch in raw)
+        or any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or (0xD800 <= ord(ch) <= 0xDFFF) for ch in raw)
     ):
-        raise JiraApiError(f"Invalid issue reference: {issue_key!r}")
+        raise JiraApiError(f"Invalid issue reference: {raw_full!r}")
     return quote(raw, safe="")
 
 
@@ -1096,12 +1122,12 @@ class JiraClient:
             item_occ: dict[str, int] = {}
             tagged_values: list[tuple[str, str, dict[str, Any]]] = []
             for v in values:
-                pid = _clean_json_str(str(v["id"])).strip() if v.get("id") is not None else ""
+                pid = _clean_json_str(_safe_str(v["id"])).strip() if v.get("id") is not None else ""
                 if pid:
                     page_ids.append(pid)
                     tagged_values.append(("id", pid, v))
                 else:
-                    s_item = json.dumps(v, sort_keys=True, default=str)
+                    s_item = json.dumps(v, sort_keys=True, default=_safe_str)
                     occ = item_occ.get(s_item, 0)
                     item_occ[s_item] = occ + 1
                     sig_key = f"{occ}:{s_item}"
@@ -1200,12 +1226,12 @@ class JiraClient:
             item_occ: dict[str, int] = {}
             tagged_values: list[tuple[str, str, dict[str, Any]]] = []
             for v in values:
-                pid = _clean_json_str(str(v["id"])).strip() if v.get("id") is not None else ""
+                pid = _clean_json_str(_safe_str(v["id"])).strip() if v.get("id") is not None else ""
                 if pid:
                     page_ids.append(pid)
                     tagged_values.append(("id", pid, v))
                 else:
-                    s_item = json.dumps(v, sort_keys=True, default=str)
+                    s_item = json.dumps(v, sort_keys=True, default=_safe_str)
                     occ = item_occ.get(s_item, 0)
                     item_occ[s_item] = occ + 1
                     sig_key = f"{occ}:{s_item}"
@@ -1439,7 +1465,7 @@ class JiraClient:
                 if all(aid in seen_account_ids for aid in page_ids):
                     break
             else:
-                sig = json.dumps(users, sort_keys=True, default=str)
+                sig = json.dumps(users, sort_keys=True, default=_safe_str)
                 if sig in seen_page_sigs:
                     break
                 seen_page_sigs.add(sig)
