@@ -1,3 +1,3 @@
 """JiraPipe: Zero-egress Customer-VPC Jira & JSM Cloud sync runner."""
 
-__version__ = "1.2.14"
+__version__ = "1.2.15"

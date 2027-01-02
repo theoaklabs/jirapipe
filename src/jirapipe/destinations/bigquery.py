@@ -296,13 +296,22 @@ def _escape_bq_ident(name: str) -> str:
 
 
 def _serialize_bq_row(row: dict[str, Any], schema_fields: list[bigquery.SchemaField]) -> dict[str, Any]:
-    lower_row = {_safe_str(k).lower(): v for k, v in row.items()}
+    lower_row: dict[str, Any] = {}
+    lower_nonempty_row: dict[str, Any] = {}
+    for k, v in row.items():
+        kl = _safe_str(k).lower()
+        lower_row[kl] = v
+        if v is not None and (not isinstance(v, str) or v.strip() != ""):
+            lower_nonempty_row[kl] = v
     out: dict[str, Any] = {}
     for sf in schema_fields:
+        sf_low = sf.name.lower()
         if sf.name in row:
             val = row[sf.name]
+            if (val is None or (isinstance(val, str) and val.strip() == "")) and sf_low in lower_nonempty_row:
+                val = lower_nonempty_row[sf_low]
         else:
-            val = lower_row.get(sf.name.lower())
+            val = lower_nonempty_row.get(sf_low, lower_row.get(sf_low))
         if val is None:
             out[sf.name] = None
             continue

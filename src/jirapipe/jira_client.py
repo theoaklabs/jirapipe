@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -69,6 +70,13 @@ def _validate_cloud_id(cloud_id: str) -> str:
 
 
 _DEPRECATED_6TO4_RELAY_NET = ipaddress.IPv4Network("192.88.99.0/24")
+
+
+def _has_disallowed_unicode_ctrl(s: str) -> bool:
+    return any(
+        ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+        for ch in s
+    )
 
 
 def _check_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, label: str) -> None:
@@ -245,7 +253,7 @@ def _parse_env_proxies() -> tuple[dict[str, str], list[str]]:
         raw = os.environ.get(key)
         if not raw or not raw.strip():
             continue
-        if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
+        if _has_disallowed_unicode_ctrl(raw):
             raise ValueError(f"Invalid proxy URL configured in {key}: contains control characters.")
         url = raw.strip()
         if any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in url):
@@ -524,7 +532,7 @@ def _build_client_transport_kwargs(transport: httpx.BaseTransport | None) -> dic
 
 def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     raw_in = site_url or ""
-    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw_in):
+    if _has_disallowed_unicode_ctrl(raw_in):
         raise ValueError("Jira site_url must not contain control characters.")
     raw = raw_in.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
@@ -543,6 +551,8 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError("Jira site_url must not contain query parameters or fragments.")
     if parsed.path not in ("", "/"):
         raise ValueError("Jira site_url must not include a URL path.")
+    if parsed.netloc.endswith(":"):
+        raise ValueError("Jira site_url has an empty port.")
     if re.search(r":0\d+$", parsed.netloc):
         raise ValueError("Jira site_url must not use a leading-zero port.")
     try:
@@ -555,19 +565,21 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
     raw_host = (parsed.hostname or "").lower()
     if raw_host.endswith(".."):
         raise ValueError("Jira site_url must include a valid hostname.")
-    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
-    if not host or any(ch in host for ch in ("\\", "%", ";")):
-        raise ValueError("Jira site_url must include a valid hostname.")
-
-    is_ipv6 = ":" in host
-    if not is_ipv6:
-        # Normalize IDNA/fullwidth dots (e.g. U+3002, U+FF0E) to ASCII BEFORE suffix/IP checks.
+    is_ipv6 = ":" in raw_host
+    if is_ipv6:
+        host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+        if not host or any(ch in host for ch in ("\\", "%", ";")):
+            raise ValueError("Jira site_url must include a valid hostname.")
+    else:
+        if not raw_host or any(ch in raw_host for ch in ("\\", "%", ";")):
+            raise ValueError("Jira site_url must include a valid hostname.")
+        # Normalize IDNA/fullwidth dots (e.g. U+3002, U+FF0E) BEFORE stripping any single trailing dot.
         try:
-            idna_host = host.encode("idna").decode("ascii").lower()
+            idna_host = raw_host.encode("idna").decode("ascii").lower()
         except UnicodeError as exc:
-            raise ValueError(f"Jira site_url host '{host}' is not a valid hostname.") from exc
+            raise ValueError(f"Jira site_url host '{raw_host}' is not a valid hostname.") from exc
         if idna_host.endswith(".."):
-            raise ValueError(f"Jira site_url host '{host}' is not a valid hostname.")
+            raise ValueError(f"Jira site_url host '{raw_host}' is not a valid hostname.")
         host = idna_host[:-1] if idna_host.endswith(".") else idna_host
         if len(host) > 253:
             raise ValueError(f"Jira site_url host '{host}' exceeds maximum hostname length.")
@@ -602,7 +614,7 @@ def _validate_site_url(site_url: str, *, resolve_dns: bool = False) -> str:
             _assert_host_resolves_public(host)
 
     if is_ipv6:
-        return f"https://[{host}]"
+        return f"https://[{ip}]" if ip is not None else f"https://[{host}]"
     return f"https://{host}"
 
 
@@ -678,7 +690,7 @@ def _validate_api_path(path: str) -> str:
 
 def _validate_issue_ref(issue_key: Any) -> str:
     raw_full = "" if issue_key is None else _safe_str(issue_key)
-    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or (0xD800 <= ord(ch) <= 0xDFFF) for ch in raw_full):
+    if _has_disallowed_unicode_ctrl(raw_full) or any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_full):
         raise JiraApiError(f"Invalid issue reference: {raw_full!r}")
     raw = raw_full.strip()
     if (
@@ -1309,7 +1321,7 @@ class JiraClient:
             raw_vals = data.get("values")
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             page_sig = tuple(
-                _clean_json_str(str(v.get("id") if v.get("id") is not None else v.get("name") or ""))
+                _clean_json_str(_safe_str(v.get("id") if v.get("id") is not None else v.get("name") or ""))
                 for v in values
             )
             if page_sig and page_sig in seen_sla_sigs:
@@ -1383,7 +1395,7 @@ class JiraClient:
                 return None
             values = [v for v in raw_vals if isinstance(v, dict)] if isinstance(raw_vals, list) else []
             page_sig = tuple(
-                _clean_json_str(str(sd.get("id") if sd.get("id") is not None else sd.get("projectKey") or ""))
+                _clean_json_str(_safe_str(sd.get("id") if sd.get("id") is not None else sd.get("projectKey") or ""))
                 for sd in values
             )
             if page_sig and page_sig in seen_sd_sigs:
@@ -1395,7 +1407,7 @@ class JiraClient:
             if page_sig:
                 seen_sd_sigs.add(page_sig)
             for sd in values:
-                pkey = _clean_json_str(str(sd.get("projectKey") or "")).strip().upper()
+                pkey = _clean_json_str(_safe_str(sd.get("projectKey") or "")).strip().upper()
                 if pkey:
                     keys.add(pkey)
             is_last = _is_true_flag(data.get("isLastPage")) if "isLastPage" in data else True
@@ -1455,7 +1467,7 @@ class JiraClient:
             page_ids = [
                 aid
                 for aid in (
-                    str(u.get("accountId") or "").strip()
+                    _safe_str(u.get("accountId") or "").strip()
                     for u in users
                     if isinstance(u, dict)
                 )
@@ -1472,7 +1484,7 @@ class JiraClient:
             for u in users:
                 if not isinstance(u, dict):
                     continue
-                aid = str(u.get("accountId") or "").strip()
+                aid = _safe_str(u.get("accountId") or "").strip()
                 if aid:
                     if aid in seen_account_ids:
                         continue
@@ -1511,7 +1523,7 @@ class JiraClient:
 
         try:
             fields = self.get_fields()
-            custom_count = sum(1 for f in fields if str(f.get("id") or "").startswith("customfield_"))
+            custom_count = sum(1 for f in fields if _safe_str(f.get("id") or "").startswith("customfield_"))
             checks["fields"] = {"ok": True, "total_fields": len(fields), "custom_fields": custom_count}
         except Exception as exc:
             checks["fields"] = {"ok": False, "error": str(exc)}

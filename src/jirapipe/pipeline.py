@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import math
 import re
 import sys
@@ -65,7 +66,7 @@ def _extract_site_host(source_key: str) -> str:
     s = source_key.strip()
     if not s:
         return ""
-    if s.startswith(("https://[", "http://[", "[")):
+    if s.lower().startswith(("https://[", "http://[", "[")):
         bracket_end = s.find("]")
         if bracket_end == -1:
             return ""
@@ -80,7 +81,13 @@ def _extract_site_host(source_key: str) -> str:
         parsed = urlparse(prefix if "://" in prefix else f"https://{prefix}")
     except ValueError:
         return ""
-    return (parsed.hostname or "").rstrip(".").lower()
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if ":" in host:
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            return ""
+    return host
 
 
 def _validate_jql_filter(jql_filter: str) -> str:
@@ -383,10 +390,10 @@ def run_sync(
             sla_keys: list[str] = []
             for entry in entries:
                 issue = entry["issue"]
-                key = _clean_json_str(str(issue.get("key") or "")).strip()
+                key = _clean_json_str(_safe_str(issue.get("key") or "")).strip()
                 fields_obj = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
                 proj_obj = fields_obj.get("project")
-                pkey = _clean_json_str(str((proj_obj if isinstance(proj_obj, dict) else {}).get("key") or "")).strip().upper()
+                pkey = _clean_json_str(_safe_str((proj_obj if isinstance(proj_obj, dict) else {}).get("key") or "")).strip().upper()
                 if not key:
                     continue
                 if jsm_project_keys is not None and pkey and pkey not in jsm_project_keys:
@@ -397,7 +404,7 @@ def run_sync(
             if sla_keys:
                 slas_by_key = client.get_jsm_slas_batch(sla_keys, max_workers=sla_workers)
                 for entry in entries:
-                    k = _clean_json_str(str(entry["issue"].get("key") or "")).strip()
+                    k = _clean_json_str(_safe_str(entry["issue"].get("key") or "")).strip()
                     entry["slas"] = slas_by_key.get(k, [])
 
         batch = transform_issue_batch(
@@ -434,6 +441,8 @@ def run_sync(
             )
 
     for issue in client.iter_issues_jql(jql, expand_changelog=want_history, page_size=min(100, batch_size)):
+        if not isinstance(issue, dict):
+            continue
         raw_id = issue.get("id")
         clean_id = _clean_json_str(_safe_str(raw_id)).strip() if raw_id is not None else ""
         raw_key = issue.get("key")

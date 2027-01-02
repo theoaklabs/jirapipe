@@ -711,11 +711,26 @@ class SnowflakeDestination:
         insert_vals = ", ".join(f'S."{c.upper().replace(chr(34), chr(34) * 2)}"' for c in col_names)
         chunk_size = max(1, min(1000, 100_000 // max(1, len(col_names))))
 
+        def _get_ci(r: dict[str, Any], col: str) -> Any:
+            if col in r:
+                v = r[col]
+                if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                    return v
+            col_low = col.lower()
+            fallback = r.get(col)
+            for k, v in r.items():
+                if _safe_str(k).lower() == col_low:
+                    if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                        return v
+                    if fallback is None:
+                        fallback = v
+            return fallback
+
         cur = self.conn.cursor()
         try:
             cur.execute(f"CREATE OR REPLACE TEMPORARY TABLE {stg_fq} ({col_defs})")
             values = [
-                tuple(_serialize_sf_val(r.get(c), dtype) for c, dtype in cols)
+                tuple(_serialize_sf_val(_get_ci(r, c), dtype) for c, dtype in cols)
                 for r in deduped
             ]
             insert_sql = f"INSERT INTO {stg_fq} ({col_list}) VALUES ({placeholders})"

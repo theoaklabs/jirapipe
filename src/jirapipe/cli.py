@@ -26,7 +26,7 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----|[\s\S]*)"
 )
 _PARAM_AUTH_HEADER_RE = re.compile(
-    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)(?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|\\*["'](?=[^\r\n,}\]\s]))"""
+    r"""(?ix)(?<![A-Za-z0-9_])Authorization((?:\\*["'])?)[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,4}((?:\\*["'])?)(?:Digest|AWS4-HMAC-SHA256)((?:[ \t]+(?:\r?\n[ \t]+){0,4}|(?:\r?\n[ \t]+){1,4}|:[ \t]*|\\*["'](?=[^\r\n,}\]\s])))"""
 )
 _AUTH_HEADER_TOKEN_RE = re.compile(
     r"""(?ix)\b(?:
@@ -67,7 +67,7 @@ def _find_yaml_inline_comment(val: str) -> int:
     return -1
 
 
-def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int) -> bool:
+def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int, *, in_seq: bool = False) -> bool:
     """Return True when \\' at bs_idx closes a YAML 1.2 single-quoted scalar rather than escaping '."""
     nxt = bs_idx + 2
     if nxt >= end or s[nxt] in "\r\n":
@@ -99,7 +99,9 @@ def _is_yaml_sq_bs_close(s: str, bs_idx: int, end: int) -> bool:
                 k += 1
                 while k < lim and s[k] in " \t":
                     k += 1
-                return k >= end or s[k] in (":", ",", "]", "}", "\r", "\n")
+                if in_seq:
+                    return k >= end or s[k] in (":", ",", "]", "}", "\r", "\n")
+                return k < lim and s[k] == ":" and (k + 1 >= end or s[k + 1] in " \t\r\n,}]")
             return False
         key_start = k
         while k < lim and (s[k].isalnum() or s[k] in "_.-"):
@@ -186,6 +188,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
             pos = min(i, n)
         elif ch in "{[":
             depth = 1
+            bracket_stack = [ch]
             i += 1
             while i < n and depth > 0:
                 c = text[i]
@@ -202,12 +205,13 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                     continue
                 if c == "'":
                     i += 1
+                    in_seq_ctx = bool(bracket_stack) and bracket_stack[-1] == "["
                     while i < n:
                         if (
                             text[i] == "\\"
                             and i + 1 < n
                             and text[i + 1] == "'"
-                            and not _is_yaml_sq_bs_close(text, i, n)
+                            and not _is_yaml_sq_bs_close(text, i, n, in_seq=in_seq_ctx)
                         ):
                             i += 2
                         elif text[i] == "'":
@@ -221,8 +225,11 @@ def _redact_yaml_flow_passwords(text: str) -> str:
                     continue
                 if c in "{[":
                     depth += 1
+                    bracket_stack.append(c)
                 elif c in "}]":
                     depth -= 1
+                    if bracket_stack:
+                        bracket_stack.pop()
                 i += 1
             out.append("***")
             pos = min(i, n)
@@ -236,7 +243,7 @@ def _redact_yaml_flow_passwords(text: str) -> str:
     return "".join(out)
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^(?:(?:!\S*|&\S+)\s+)*[|>](?:[+-]\d*|\d+[+-]?)?$")
 _YAML_TAG_ANCHOR_PREFIX_RE = re.compile(r"^(?:(?:!\S*|&\S+)(?:\s+|$))+")
-_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]]*|&[^\s,}\]]+)(?:[ \t\r\n]+|(?=[,}\]]|$)))+")
+_YAML_TAG_ANCHOR_AT_POS_RE = re.compile(r"(?:(?:![^\s,}\]{\[]*|&[^\s,}\]{\[]+)(?:[ \t\r\n]+|(?=[,}\]{\[]|$)))+")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -258,6 +265,7 @@ def _redact_param_auth_headers(text: str) -> str:
         out.append(text[pos : m.end()])
         after_auth_q = m.group(1) or ""
         val_q = m.group(2) or ""
+        sep = m.group(3) or ""
         lead_q = ""
         if m.start() > 0 and text[m.start() - 1] in ('"', "'"):
             q_end = m.start() - 1
@@ -265,7 +273,10 @@ def _redact_param_auth_headers(text: str) -> str:
             while q_start > 0 and text[q_start - 1] == "\\":
                 q_start -= 1
             lead_q = text[q_start : q_end + 1]
-        if val_q:
+        if val_q and sep == val_q:
+            open_q = ""
+            open_bs = 0
+        elif val_q:
             open_q = val_q[-1]
             open_bs = len(val_q) - 1
         elif lead_q and not after_auth_q:
@@ -1022,6 +1033,7 @@ def _redact_yaml_passwords(text: str) -> str:
         val_stripped = _strip_yaml_tag_anchor(val.lstrip(" \t"))
         if val_stripped and val_stripped[0] in "{[":
             depth = 0
+            bracket_stack: list[str] = []
             j = 0
             vs_len = len(val_stripped)
             while j < vs_len:
@@ -1039,12 +1051,13 @@ def _redact_yaml_passwords(text: str) -> str:
                     continue
                 if c == "'":
                     j += 1
+                    in_seq_ctx = bool(bracket_stack) and bracket_stack[-1] == "["
                     while j < vs_len:
                         if (
                             val_stripped[j] == "\\"
                             and j + 1 < vs_len
                             and val_stripped[j + 1] == "'"
-                            and not _is_yaml_sq_bs_close(val_stripped, j, vs_len)
+                            and not _is_yaml_sq_bs_close(val_stripped, j, vs_len, in_seq=in_seq_ctx)
                         ):
                             j += 2
                         elif val_stripped[j] == "'" and j + 1 < vs_len and val_stripped[j + 1] == "'":
@@ -1057,8 +1070,11 @@ def _redact_yaml_passwords(text: str) -> str:
                     continue
                 if c in "{[":
                     depth += 1
+                    bracket_stack.append(c)
                 elif c in "}]":
                     depth -= 1
+                    if bracket_stack:
+                        bracket_stack.pop()
                     if depth == 0:
                         break
                 j += 1
@@ -1085,12 +1101,13 @@ def _redact_yaml_passwords(text: str) -> str:
                         continue
                     if c == "'":
                         k += 1
+                        in_seq_ctx = bool(bracket_stack) and bracket_stack[-1] == "["
                         while k < ns_len:
                             if (
                                 nxt_s[k] == "\\"
                                 and k + 1 < ns_len
                                 and nxt_s[k + 1] == "'"
-                                and not _is_yaml_sq_bs_close(nxt_s, k, ns_len)
+                                and not _is_yaml_sq_bs_close(nxt_s, k, ns_len, in_seq=in_seq_ctx)
                             ):
                                 k += 2
                             elif nxt_s[k] == "'" and k + 1 < ns_len and nxt_s[k + 1] == "'":
@@ -1103,8 +1120,11 @@ def _redact_yaml_passwords(text: str) -> str:
                         continue
                     if c in "{[":
                         depth += 1
+                        bracket_stack.append(c)
                     elif c in "}]":
                         depth -= 1
+                        if bracket_stack:
+                            bracket_stack.pop()
                     k += 1
                 pad_len = len(nxt_s) - len(nxt_s.lstrip(" \t"))
                 out.append(f"{nxt_s[:pad_len]}***{nxt_eol}")

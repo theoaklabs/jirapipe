@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
+from urllib.parse import unquote
 
 CUSTOMFIELD_COL_RE = re.compile(r"\Acustomfield_[0-9]+\Z")
 _STRICT_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
@@ -45,9 +46,21 @@ _USER_CONTAINER_KEYS = frozenset({
 })
 
 
+def _bounded_unquote(s: str, rounds: int = 4) -> str:
+    cur = s
+    for _ in range(rounds):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _has_account_id_param(s: str) -> bool:
     low = s.lower()
-    return any(
+    if any(
         tok in low
         for tok in (
             "accountid=",
@@ -57,13 +70,32 @@ def _has_account_id_param(s: str) -> bool:
             "account%49d",
             "account%69d",
         )
-    )
+    ):
+        return True
+    if "%" in s:
+        dec_low = _bounded_unquote(s).lower()
+        return "accountid=" in dec_low or "[~accountid:" in dec_low
+    return False
+
+
+def _bytes_to_clean_pii_str(raw_b: bytes, salt: str | None) -> str:
+    if salt:
+        loose = _clean_json_str(raw_b.decode("utf-8", errors="ignore"))
+        if _has_account_id_param(loose):
+            return _redact_url_account_id(loose, salt)
+    return _clean_json_str(_encode_bytes_for_json(raw_b))
 
 
 def _has_user_self_url(d: dict[str, Any]) -> bool:
     for k, v in d.items():
-        if _clean_json_str(_safe_str(k)).lower() == "self" and isinstance(v, str) and _has_account_id_param(_clean_json_str(v)):
+        if _clean_json_str(_safe_str(k)).lower() != "self":
+            continue
+        if isinstance(v, str) and _has_account_id_param(_clean_json_str(v)):
             return True
+        if isinstance(v, (bytes, bytearray)):
+            v_s = _clean_json_str(bytes(v).decode("utf-8", errors="ignore"))
+            if _has_account_id_param(v_s):
+                return True
     return False
 
 
@@ -79,7 +111,7 @@ _ACCOUNT_ID_QS_RE = re.compile(
     r"(account(?:id|%49d|%69d)(?:=|%3d|%253d))((?:(?!(?:%26|%2526))[^&\s])+)",
     re.IGNORECASE,
 )
-_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:)([^\]\s]+)(\])", re.IGNORECASE)
+_WIKI_ACCOUNT_ID_RE = re.compile(r"(\[~accountid:[ \t]*)([^\]\s]+)([ \t]*\])", re.IGNORECASE)
 _MAX_SAFE_INT_FOR_FLOAT64 = 1 << 53
 _MAX_SAFE_INT_DIGITS = 100
 _MAX_SAFE_STR_INT_BITS = 14280
@@ -176,10 +208,22 @@ def _redact_url_account_id(url: str, salt: str) -> str:
         lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}",
         url,
     )
-    return _WIKI_ACCOUNT_ID_RE.sub(
+    scrubbed = _WIKI_ACCOUNT_ID_RE.sub(
         lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}{m.group(3)}",
         scrubbed,
     )
+    if "%" in scrubbed:
+        decoded = _bounded_unquote(scrubbed)
+        if decoded != scrubbed and (_ACCOUNT_ID_QS_RE.search(decoded) or _WIKI_ACCOUNT_ID_RE.search(decoded)):
+            scrubbed = _ACCOUNT_ID_QS_RE.sub(
+                lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}",
+                decoded,
+            )
+            scrubbed = _WIKI_ACCOUNT_ID_RE.sub(
+                lambda m: f"{m.group(1)}{_hash_pii(m.group(2), salt)}{m.group(3)}",
+                scrubbed,
+            )
+    return scrubbed
 
 
 def _dict_get_clean(d: dict[str, Any], key: str) -> Any:
@@ -275,7 +319,7 @@ def _redact_nested_pii(
                                     salt,
                                     _depth=_depth + 1,
                                     _max_depth=_max_depth,
-                                    _in_user_context=(ak_low in _USER_CONTAINER_KEYS),
+                                    _in_user_context=(_in_user_context or (ak_low in _USER_CONTAINER_KEYS)),
                                 )
                             )
                             for item in av
@@ -288,7 +332,7 @@ def _redact_nested_pii(
                                 _redact_url_account_id(_clean_json_str(uv), salt)
                                 if isinstance(uv, str)
                                 else (
-                                    _redact_url_account_id(_clean_json_str(_encode_bytes_for_json(bytes(uv))), salt)
+                                    _bytes_to_clean_pii_str(bytes(uv), salt)
                                     if isinstance(uv, (bytes, bytearray))
                                     else _redact_nested_pii(uv, salt, _depth=_depth + 1, _max_depth=_max_depth)
                                 )
@@ -301,7 +345,7 @@ def _redact_nested_pii(
                             salt,
                             _depth=_depth + 1,
                             _max_depth=_max_depth,
-                            _in_user_context=(ak_low in _USER_CONTAINER_KEYS),
+                            _in_user_context=(_in_user_context or (ak_low in _USER_CONTAINER_KEYS)),
                         )
                 out[k] = out_attrs
             elif (
@@ -345,7 +389,7 @@ def _redact_nested_pii(
                     self_str := (
                         _clean_json_str(v)
                         if isinstance(v, str)
-                        else _clean_json_str(_encode_bytes_for_json(bytes(v)))
+                        else _bytes_to_clean_pii_str(bytes(v), salt)
                     )
                 )
             ):
@@ -356,7 +400,7 @@ def _redact_nested_pii(
                         _redact_url_account_id(_clean_json_str(av), salt)
                         if isinstance(av, str)
                         else (
-                            _redact_url_account_id(_clean_json_str(_encode_bytes_for_json(bytes(av))), salt)
+                            _bytes_to_clean_pii_str(bytes(av), salt)
                             if isinstance(av, (bytes, bytearray))
                             else _redact_nested_pii(av, salt, _depth=_depth + 1, _max_depth=_max_depth)
                         )
@@ -384,10 +428,7 @@ def _redact_nested_pii(
             for item in val
         ]
     if isinstance(val, (bytes, bytearray)):
-        clean_b = _clean_json_str(_encode_bytes_for_json(bytes(val)))
-        if _has_account_id_param(clean_b):
-            return _redact_url_account_id(clean_b, salt)
-        return clean_b
+        return _bytes_to_clean_pii_str(bytes(val), salt)
     if isinstance(val, str):
         clean_val = _clean_json_str(val)
         if _has_account_id_param(clean_val):
@@ -423,14 +464,14 @@ def _classify_custom_fields(
     for meta in fields_meta:
         if not isinstance(meta, dict):
             continue
-        fid = _clean_json_str(str(meta.get("id") or ""))
+        fid = _clean_json_str(_safe_str(meta.get("id") or ""))
         if not CUSTOMFIELD_COL_RE.match(fid):
             continue
-        name_low = _clean_json_str(str(meta.get("name") or "")).strip().lower()
+        name_low = _clean_json_str(_safe_str(meta.get("name") or "")).strip().lower()
         schema = meta.get("schema") if isinstance(meta.get("schema"), dict) else {}
-        stype = _clean_json_str(str(schema.get("type") or "")).strip().lower()
-        items = _clean_json_str(str(schema.get("items") or "")).strip().lower()
-        scustom = _clean_json_str(str(schema.get("custom") or "")).strip().lower()
+        stype = _clean_json_str(_safe_str(schema.get("type") or "")).strip().lower()
+        items = _clean_json_str(_safe_str(schema.get("items") or "")).strip().lower()
+        scustom = _clean_json_str(_safe_str(schema.get("custom") or "")).strip().lower()
         if (
             any(tok in scustom for tok in ("textarea", "textfield", "readonlyfield", "richtext"))
             or ("comment" in scustom and stype in ("string", ""))
@@ -622,9 +663,9 @@ def extract_custom_fields_catalog(
         rows.append(
             {
                 "field_id": _strip_nul(field_id),
-                "name": _strip_nul(str(meta.get("name") or field_id)),
-                "schema_type": _strip_nul(str(schema.get("type") or "string")),
-                "schema_custom": _strip_nul(str(schema.get("custom") or "") or None),
+                "name": _strip_nul(_safe_str(meta.get("name") or field_id)),
+                "schema_type": _strip_nul(_safe_str(schema.get("type") or "string")),
+                "schema_custom": _strip_nul(_safe_str(schema.get("custom") or "") or None),
                 "is_array": schema.get("type") == "array",
                 "synced_at": synced_at,
             }
@@ -651,7 +692,7 @@ def _normalize_customfield_raw(
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, (bytes, bytearray)):
-        value = _encode_bytes_for_json(bytes(value))
+        value = _bytes_to_clean_pii_str(bytes(value), pii_salt)
     if isinstance(value, str):
         cleaned = _clean_json_str(value)
         if is_user_field and pii_salt and cleaned:
@@ -707,7 +748,13 @@ def _normalize_customfield_raw(
                 if _clean_json_str(_safe_str(k)).lower() == "accountid" and isinstance(v, str) and _clean_json_str(v):
                     return _hash_pii(_clean_json_str(v), pii_salt)
         return (
-            _redact_nested_pii(value, pii_salt, _depth=_depth + 1, _max_depth=_max_depth)
+            _redact_nested_pii(
+                value,
+                pii_salt,
+                _depth=_depth + 1,
+                _max_depth=_max_depth,
+                _in_user_context=is_user_field,
+            )
             if pii_salt
             else value
         )
@@ -752,16 +799,16 @@ def infer_sql_type(schema_type: str | None, value: Any = None) -> str:
 def _current_core_field_pair(fields: dict[str, Any], field_id: str) -> tuple[str | None, str | None]:
     if field_id == "status":
         obj = fields.get("status") if isinstance(fields.get("status"), dict) else {}
-        return (str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
+        return (_safe_str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
     if field_id == "priority":
         obj = fields.get("priority") if isinstance(fields.get("priority"), dict) else {}
-        return (str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
+        return (_safe_str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
     if field_id == "assignee":
         obj = fields.get("assignee") if isinstance(fields.get("assignee"), dict) else {}
         return (obj.get("accountId"), obj.get("displayName"))
     if field_id == "issuetype":
         obj = fields.get("issuetype") if isinstance(fields.get("issuetype"), dict) else {}
-        return (str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
+        return (_safe_str(obj.get("id")) if obj.get("id") is not None else None, obj.get("name"))
     return (None, None)
 
 
@@ -785,8 +832,8 @@ def reconstruct_field_history(
 ) -> list[dict[str, Any]]:
     """Emit full field-history rows including synthesized initial `issue_created` state."""
     active_salt = _require_pii_salt(hash_user_pii, pii_salt)
-    issue_id = str(_strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))).strip()
-    issue_key = str(_strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))).strip()
+    issue_id = str(_strip_nul(_safe_str(issue.get("id") if issue.get("id") is not None else ""))).strip()
+    issue_key = str(_strip_nul(_safe_str(issue.get("key") if issue.get("key") is not None else ""))).strip()
     stable_ref = issue_id or issue_key
     fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
     created_at = parse_jira_timestamp(fields.get("created")) or synced_at
@@ -866,9 +913,9 @@ def reconstruct_field_history(
         author_name = _strip_nul(author.get("displayName"))
         if active_salt:
             if author_id is not None:
-                author_id = _hash_pii(str(author_id), active_salt)
+                author_id = _hash_pii(_safe_str(author_id), active_salt)
             if author_name is not None:
-                author_name = _hash_pii(str(author_name), active_salt)
+                author_name = _hash_pii(_safe_str(author_name), active_salt)
 
         raw_items = hist.get("items")
         items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
@@ -1005,8 +1052,8 @@ def reconstruct_field_history(
         if core_field in earliest_by_canon:
             continue
         cur_val, cur_str = _current_core_field_pair(fields, core_field)
-        cur_val = _strip_nul(str(cur_val)) if cur_val is not None else None
-        cur_str = _strip_nul(str(cur_str)) if cur_str is not None else None
+        cur_val = _strip_nul(_safe_str(cur_val)) if cur_val is not None else None
+        cur_str = _strip_nul(_safe_str(cur_str)) if cur_str is not None else None
         if (cur_val is None or cur_val == "") and (cur_str is None or cur_str == ""):
             continue
         if active_salt and core_field.lower() in all_pii_fields:
@@ -1110,8 +1157,8 @@ def transform_issue_batch(
         raw_slas = entry.get("slas")
         slas = raw_slas if isinstance(raw_slas, (list, tuple)) else []
 
-        issue_id = str(_strip_nul(str(issue.get("id") if issue.get("id") is not None else ""))).strip()
-        issue_key = str(_strip_nul(str(issue.get("key") if issue.get("key") is not None else ""))).strip()
+        issue_id = str(_strip_nul(_safe_str(issue.get("id") if issue.get("id") is not None else ""))).strip()
+        issue_key = str(_strip_nul(_safe_str(issue.get("key") if issue.get("key") is not None else ""))).strip()
         stable_ref = issue_id or issue_key
         fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
 
@@ -1147,9 +1194,9 @@ def transform_issue_batch(
                     active_sprint_id = sp_id
                 seen_sprints[sp_id] = {
                     "sprint_id": sp_id,
-                    "name": _strip_nul(str(sp.get("name") or sp_id)),
-                    "state": _strip_nul(str(sp.get("state") or "") or None),
-                    "board_id": _strip_nul(str(sp.get("boardId"))) if sp.get("boardId") is not None else None,
+                    "name": _strip_nul(_safe_str(sp.get("name") or sp_id)),
+                    "state": _strip_nul(_safe_str(sp.get("state") or "") or None),
+                    "board_id": _strip_nul(_safe_str(sp.get("boardId"))) if sp.get("boardId") is not None else None,
                     "goal": None if exclude_free_text else extract_adf_text(sp.get("goal"), pii_salt=active_salt),
                     "start_date": parse_jira_timestamp(sp.get("startDate")),
                     "end_date": parse_jira_timestamp(sp.get("endDate")),
@@ -1254,7 +1301,7 @@ def transform_issue_batch(
         issue_row: dict[str, Any] = {
             "issue_id": issue_id,
             "issue_key": issue_key,
-            "project_key": _clean_json_str(str(project.get("key") or "")).strip(),
+            "project_key": _clean_json_str(_safe_str(project.get("key") or "")).strip(),
             "project_name": _strip_nul(project.get("name")),
             "issue_type": _strip_nul(issuetype.get("name")),
             "is_subtask": bool(issuetype.get("subtask", False)),
@@ -1325,11 +1372,12 @@ def transform_issue_batch(
             wl_author_name = _strip_nul(wl_author.get("displayName"))
             if active_salt:
                 if wl_author_id is not None:
-                    wl_author_id = _hash_pii(str(wl_author_id), active_salt)
+                    wl_author_id = _hash_pii(_safe_str(wl_author_id), active_salt)
                 if wl_author_name is not None:
-                    wl_author_name = _hash_pii(str(wl_author_name), active_salt)
+                    wl_author_name = _hash_pii(_safe_str(wl_author_name), active_salt)
+            canon_wl_key = f"{stable_ref}:{_format_history_id_part(wl_id)}"
             full_wl_id = f"{stable_ref}:{wl_id}"
-            seen_wl_ids[full_wl_id] = {
+            seen_wl_ids[canon_wl_key] = {
                 "worklog_id": full_wl_id,
                 "issue_id": issue_id,
                 "issue_key": issue_key,
@@ -1425,9 +1473,9 @@ def transform_issue_batch(
                     if isinstance(val, datetime):
                         row[fid] = val.isoformat()
                     elif isinstance(val, float) and math.isfinite(val) and val.is_integer():
-                        row[fid] = str(int(val))
+                        row[fid] = _safe_str(int(val))
                     else:
-                        row[fid] = str(val)
+                        row[fid] = _safe_str(val)
 
     batch.sprints = list(seen_sprints.values())
     return batch

@@ -744,15 +744,18 @@ class PostgresDestination:
                 pg_type = (col_types or {}).get(col, "")
                 if val is not None:
                     if isinstance(val, datetime):
-                        aware = _normalize_utc(val)
-                        if pg_type == "DATE":
-                            val = aware.date()
-                        elif pg_type in _TEXT_PG_TYPES:
-                            val = aware.isoformat()
-                        elif pg_type in {"JSON", "JSONB"}:
-                            val = _safe_json_dumps(aware.isoformat())
+                        if pg_type in _numeric_pg_types or pg_type == "BOOLEAN":
+                            val = None
                         else:
-                            val = aware
+                            aware = _normalize_utc(val)
+                            if pg_type == "DATE":
+                                val = aware.date()
+                            elif pg_type in _TEXT_PG_TYPES:
+                                val = aware.isoformat()
+                            elif pg_type in {"JSON", "JSONB"}:
+                                val = _safe_json_dumps(aware.isoformat())
+                            else:
+                                val = aware
                     elif isinstance(val, float) and not math.isfinite(val):
                         val = None
                     elif isinstance(val, Decimal) and not val.is_finite():
@@ -829,6 +832,8 @@ class PostgresDestination:
                                 val = None
                         else:
                             val = None
+                    elif pg_type in {"SMALLINT", "INTEGER", "BIGINT"} and not isinstance(val, (int, float, Decimal, str)):
+                        val = None
                     elif pg_type == "REAL" and not isinstance(val, str):
                         if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
                             val = None

@@ -501,6 +501,8 @@ class ParquetDestination:
     ) -> None:
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
+        if not (_INT64_MIN <= synced_issues <= _INT64_MAX):
+            raise ValueError(f"synced_issues {_safe_str(synced_issues)} is out of INT64 range.")
         clean_sk = _clean_json_str(_safe_str(source_key))
         if not clean_sk.strip():
             raise ValueError("source_key must not be empty.")
@@ -511,12 +513,20 @@ class ParquetDestination:
             "last_run_issues": synced_issues,
         }
         if metadata:
+            exact_clean_keys = {
+                k for k in metadata.keys() if isinstance(k, str) and _clean_json_str(k) == k
+            }
             for k, v in metadata.items():
                 clean_k = _clean_json_str(_safe_str(k))
                 if not clean_k or clean_k in {"watermark_utc", "updated_at", "last_run_issues"}:
                     continue
-                if clean_k == "since_days" and v is not None and (isinstance(v, bool) or not isinstance(v, int)):
-                    raise ValueError("since_days metadata must be an integer.")
+                if clean_k == "since_days" and v is not None:
+                    if isinstance(v, bool) or not isinstance(v, int):
+                        raise ValueError("since_days metadata must be an integer.")
+                    if not (_INT64_MIN <= v <= _INT64_MAX):
+                        raise ValueError(f"since_days {_safe_str(v)} is out of INT64 range.")
+                if clean_k in exact_clean_keys and k != clean_k:
+                    continue
                 entry[clean_k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         self._atomic_write_text(self.state_path, _safe_json_dumps(state, indent=2, sort_keys=True))

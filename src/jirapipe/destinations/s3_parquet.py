@@ -17,6 +17,8 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from jirapipe.destinations.parquet import (
+    _INT64_MAX,
+    _INT64_MIN,
     TABLE_PKS,
     _encode_bytes_for_text,
     _normalize_utc,
@@ -155,6 +157,8 @@ class S3ParquetDestination:
                     raise ValueError("S3 endpoint_url must not contain embedded userinfo credentials.")
                 if parsed_ep.netloc.endswith(":"):
                     raise ValueError(f"Invalid empty port in S3 endpoint_url '{endpoint_url}'.")
+                if re.search(r":0\d+$", parsed_ep.netloc):
+                    raise ValueError(f"Invalid leading-zero port in S3 endpoint_url '{endpoint_url}'.")
                 if parsed_ep.query or parsed_ep.fragment or parsed_ep.params:
                     raise ValueError("S3 endpoint_url must not contain query parameters, params, or fragments.")
                 scheme = parsed_ep.scheme.lower()
@@ -312,6 +316,8 @@ class S3ParquetDestination:
     ) -> None:
         if isinstance(synced_issues, bool) or not isinstance(synced_issues, int):
             raise ValueError("synced_issues must be an integer.")
+        if not (_INT64_MIN <= synced_issues <= _INT64_MAX):
+            raise ValueError(f"synced_issues {_safe_str(synced_issues)} is out of INT64 range.")
         clean_sk = _clean_json_str(_safe_str(source_key))
         if not clean_sk.strip():
             raise ValueError("source_key must not be empty.")
@@ -322,12 +328,20 @@ class S3ParquetDestination:
             "last_run_issues": synced_issues,
         }
         if metadata:
+            exact_clean_keys = {
+                k for k in metadata.keys() if isinstance(k, str) and _clean_json_str(k) == k
+            }
             for k, v in metadata.items():
                 clean_k = _clean_json_str(_safe_str(k))
                 if not clean_k or clean_k in {"watermark_utc", "updated_at", "last_run_issues"}:
                     continue
-                if clean_k == "since_days" and v is not None and (isinstance(v, bool) or not isinstance(v, int)):
-                    raise ValueError("since_days metadata must be an integer.")
+                if clean_k == "since_days" and v is not None:
+                    if isinstance(v, bool) or not isinstance(v, int):
+                        raise ValueError("since_days metadata must be an integer.")
+                    if not (_INT64_MIN <= v <= _INT64_MAX):
+                        raise ValueError(f"since_days {_safe_str(v)} is out of INT64 range.")
+                if clean_k in exact_clean_keys and k != clean_k:
+                    continue
                 entry[clean_k] = _sanitize_json_value(v)
         state[clean_sk] = entry
         obj_path = self._object_path("_jirapipe_state.json")

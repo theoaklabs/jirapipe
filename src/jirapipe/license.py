@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -89,6 +90,8 @@ def _b64_decode_pubkey(segment: str) -> bytes:
     if not isinstance(segment, str) or not segment.strip():
         raise LicenseError("Invalid base64 encoding in Ed25519 public key.")
     cleaned = segment.strip()
+    if not re.match(r"\A[A-Za-z0-9+/_-]+={0,2}\Z", cleaned):
+        raise LicenseError("Invalid base64 encoding in Ed25519 public key.")
     padding = "=" * (-len(cleaned) % 4)
     try:
         return base64.urlsafe_b64decode(cleaned + padding)
@@ -114,7 +117,10 @@ def _b64url_decode(segment: str) -> bytes:
 def _extract_host(site_url: str | None) -> str:
     if not isinstance(site_url, str):
         return ""
-    if any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in site_url):
+    if any(
+        ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
+        for ch in site_url
+    ):
         return ""
     raw = site_url.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in raw):
@@ -134,6 +140,8 @@ def _extract_host(site_url: str | None) -> str:
         return ""
     if parsed.path not in ("", "/"):
         return ""
+    if parsed.netloc.endswith(":"):
+        return ""
     if re.search(r":0\d+$", parsed.netloc):
         return ""
     try:
@@ -143,14 +151,11 @@ def _extract_host(site_url: str | None) -> str:
     if port not in (None, 443):
         return ""
     raw_host = (parsed.hostname or "").lower()
-    if raw_host.endswith(".."):
+    if not raw_host or raw_host.endswith("..") or any(ch in raw_host for ch in ("\\", "%", ";")):
         return ""
-    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
-    if not host or any(ch in host for ch in ("\\", "%", ";")):
-        return ""
-    if ":" not in host:
+    if ":" not in raw_host:
         try:
-            idna_host = host.encode("idna").decode("ascii").lower()
+            idna_host = raw_host.encode("idna").decode("ascii").lower()
         except UnicodeError:
             return ""
         if idna_host.endswith(".."):
@@ -165,6 +170,7 @@ def _extract_host(site_url: str | None) -> str:
         ):
             return ""
     else:
+        host = raw_host[:-1] if raw_host.endswith(".") else raw_host
         try:
             host = str(ipaddress.ip_address(host))
         except ValueError:
